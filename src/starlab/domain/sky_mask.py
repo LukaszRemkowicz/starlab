@@ -94,6 +94,42 @@ class SkyMask:
         values.flags.writeable = False
         object.__setattr__(self, "classes", values)
 
+    def painted(
+        self, start: tuple[float, float], end: tuple[float, float], radius: float, label: int
+    ) -> "SkyMask":
+        """Return a copy with cells whose centers lie within radius of the segment set to label."""
+        if label not in (FOREGROUND, SKY):
+            raise ValueError("Brush paints only foreground or sky.")
+        rows, columns = self.classes.shape
+        cell: int = self.cell_px
+        classes: ByteArray = self.classes.copy()
+        (x0, y0), (x1, y1) = start, end
+        first_col: int = max(0, int(np.floor((min(x0, x1) - radius) / cell)))
+        last_col: int = min(columns - 1, int(np.floor((max(x0, x1) + radius) / cell)))
+        first_row: int = max(0, int(np.floor((min(y0, y1) - radius) / cell)))
+        last_row: int = min(rows - 1, int(np.floor((max(y0, y1) + radius) / cell)))
+        if first_col <= last_col and first_row <= last_row:
+            centers_x: DoubleArray = np.arange(first_col, last_col + 1, dtype=np.float64) + 0.5
+            centers_x = centers_x * cell
+            centers_y: DoubleArray = np.arange(first_row, last_row + 1, dtype=np.float64) + 0.5
+            centers_y = centers_y * cell
+            px: DoubleArray = centers_x[None, :] - x0
+            py: DoubleArray = centers_y[:, None] - y0
+            dx, dy = x1 - x0, y1 - y0
+            length: float = dx * dx + dy * dy
+            t: DoubleArray = (
+                np.clip((px * dx + py * dy) / length, 0, 1) if length else np.zeros_like(px + py)
+            )
+            near: BoolArray = (px - t * dx) ** 2 + (py - t * dy) ** 2 <= radius * radius
+            classes[first_row : last_row + 1, first_col : last_col + 1][near] = label
+        height, width = self.shape
+        for x, y in (start, end):
+            if 0 <= x < width and 0 <= y < height:
+                classes[int(y // cell), int(x // cell)] = label
+        if np.array_equal(classes, self.classes):
+            return self
+        return SkyMask(cell, classes, self.shape)
+
     def keep(self, positions: ArrayLike) -> BoolArray:
         """Return in-image sky/unknown membership for each floating-point source center."""
         points: DoubleArray = np.asarray(positions, dtype=np.float64).reshape(-1, 2)
