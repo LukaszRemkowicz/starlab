@@ -26,7 +26,7 @@ from ...domain.array_types import BoolArray, Bounds, DoubleArray, FloatArray
 from ...domain.effects.render import composite
 from ...domain.effects.settings import KINDS, EffectKind, EffectParameters, EffectSettings
 from ...domain.imaging import ImageFrame, Pixels
-from ...domain.sky_mask import SkyMask
+from ...domain.sky_mask import FOREGROUND, SKY, SkyMask
 from ...domain.stars import DetectionSettings, Star
 from ...presentation.qt.image_view import ImageView
 from .image_view import ViewState
@@ -51,6 +51,7 @@ class Controller(QObject):
     count_brightness: DoubleArray
     count_eligible: BoolArray
     count_visible: BoolArray
+    stroking: bool = False
 
     def __init__(
         self,
@@ -100,6 +101,7 @@ class Controller(QObject):
         window.redo_requested.connect(self.redo)
         window.view_changed.connect(self.display)
         window.tool_changed.connect(window.image_view.set_tool)
+        self._connect_brush()
         window.centers.toggled.connect(self._centers)
         window.image_view.image_clicked.connect(self.click_star)
         window.preset_load_requested.connect(self.read_preset)
@@ -713,18 +715,63 @@ class Controller(QObject):
             effects += (1 - effects) * group
         return replace(preview, effects=effects, groups=groups)
 
-    def begin_edit(self) -> None:
+    def begin_edit(self) -> bool:
         """Group slider changes into one undo state and allow interactive preview frames."""
-        if not self.exclusive:
-            self.dragging = True
-            self.session.begin_edit()
-            if self.runner.active is not None and self.runner.active.kind == "preview":
-                self.runner.cancel()
+        if self.exclusive:
+            return False
+        self.dragging = True
+        self.session.begin_edit()
+        if self.runner.active is not None and self.runner.active.kind == "preview":
+            self.runner.cancel()
+        self.debounce.start(0)
+        return True
+
+    def _connect_brush(self) -> None:
+        """Wire the mask brush tool and its stroke signals."""
+        view: ImageView = self.window.image_view
+        self.window.tool_changed.connect(self._tool_changed)
+        view.mask_stroke_started.connect(self.begin_stroke)
+        view.mask_painted.connect(self.paint_mask)
+        view.mask_stroke_finished.connect(self.end_edit)
+
+    def _tool_changed(self, tool: str) -> None:
+        """Show the mask while the brush is selected."""
+        if tool == "brush" and self.window.mode != "mask":
+            self.window._view("mask")
+
+    def begin_stroke(self) -> None:
+        """Start one undoable brush stroke unless no editable mask exists."""
+        self.stroking = False
+        if self.session.frame is None or self.exclusive:
+            return
+        if self.session.sky_mask is None:
+            self.window.show_error(
+                "Foreground mask is not ready. Run Detect stars to prepare it."
+                if self.services.sky_mask is not None
+                else "Mask brush needs the sky model."
+            )
+            return
+        self.stroking = self.begin_edit()
+
+    def paint_mask(
+        self, x0: float, y0: float, x1: float, y1: float, radius: float, restore: bool
+    ) -> None:
+        """Apply one brush segment to the session mask and schedule a preview."""
+        mask: SkyMask | None = self.session.sky_mask
+        if not self.stroking or mask is None:
+            return
+        self.mask_preview = None
+        self.session.set_sky_mask(
+            mask.painted((x0, y0), (x1, y1), radius, SKY if restore else FOREGROUND),
+            remember=False,
+        )
+        if not self.debounce.isActive():
             self.debounce.start(0)
 
     def end_edit(self) -> None:
         """Finish a slider edit and request the final noninteractive preview."""
         self.dragging = False
+        self.stroking = False
         self.debounce.start(0)
 
     def undo(self) -> None:

@@ -201,3 +201,145 @@ def test_import_overlaps_mask_and_detection_reuses_prepared_mask(qtbot):
     assert window.controller.session.sky_mask is mask
     assert window.controller.session.detection_settings.sky_only
     assert window.controller.shutdown()
+
+
+def _brush_window(qtbot, with_mask=True, with_service=True):
+    window = create_window(backend="cpu")
+    qtbot.addWidget(window)
+    window.show()
+    controller = window.controller
+    controller.session.open(ImageFrame(np.zeros((64, 96, 3), np.float32)))
+    mask = SkyMask(1, np.ones((64, 96), np.uint8), (64, 96))
+    if with_mask:
+        controller.session.set_catalog((), sky_mask=mask)
+    if with_service:
+        controller.services.sky_mask = lambda *args: mask
+    window.set_loaded(True)
+    controller.refresh()
+    qtbot.waitUntil(lambda: not controller.runner.busy)
+    return window, controller, mask
+
+
+def test_brush_stroke_paints_foreground_in_one_undo_step(qtbot):
+    window, controller, mask = _brush_window(qtbot)
+    window.tool_changed.emit("brush")
+    assert window.mode == "mask" and window.mask_button.isChecked()
+    view = window.image_view
+    view.mask_stroke_started.emit()
+    view.mask_painted.emit(10, 10, 10, 10, 2, False)
+    view.mask_painted.emit(10, 10, 30, 10, 2, False)
+    view.mask_stroke_finished.emit()
+    painted = controller.session.sky_mask
+    assert painted is not mask and not painted.allowed_at(20, 10) and painted.allowed_at(20, 40)
+    view.mask_stroke_started.emit()
+    view.mask_painted.emit(20, 10, 20, 10, 2, True)  # restore sky
+    view.mask_stroke_finished.emit()
+    assert controller.session.sky_mask.allowed_at(20, 10)
+    controller.undo()
+    assert controller.session.sky_mask is painted
+    controller.undo()
+    assert controller.session.sky_mask is mask
+    assert not controller.session.edited
+    assert controller.shutdown()
+
+
+def test_brush_with_real_mouse_events(qtbot):
+    from PySide6.QtCore import QPoint, Qt
+
+    window, controller, mask = _brush_window(qtbot)
+    window.tool_changed.emit("brush")
+    view = window.image_view
+    center = QPoint(view.viewport().width() // 2, view.viewport().height() // 2)
+    qtbot.mousePress(view.viewport(), Qt.MouseButton.LeftButton, pos=center)
+    qtbot.mouseRelease(view.viewport(), Qt.MouseButton.LeftButton, pos=center)
+    point = view.mapToScene(center)
+    assert not controller.session.sky_mask.allowed_at(point.x() - 0.5, point.y() - 0.5)
+    assert controller.shutdown()
+
+
+def test_brush_without_mask_reports_and_changes_nothing(qtbot):
+    window, controller, _ = _brush_window(qtbot, with_mask=False)
+    view = window.image_view
+    view.mask_stroke_started.emit()
+    view.mask_painted.emit(10, 10, 10, 10, 2, False)
+    view.mask_stroke_finished.emit()
+    assert controller.session.sky_mask is None
+    assert "not ready" in window.error_label.text()
+    window.show_error("")
+    controller.services.sky_mask = None
+    view.mask_stroke_started.emit()
+    view.mask_painted.emit(10, 10, 10, 10, 2, False)
+    view.mask_stroke_finished.emit()
+    assert controller.session.sky_mask is None
+    assert "sky model" in window.error_label.text()
+    assert controller.shutdown()
+
+
+def test_brush_drag_with_alt_restores_sky(qtbot):
+    from PySide6.QtCore import QPoint, Qt
+
+    window, controller, mask = _brush_window(qtbot)
+    window.tool_changed.emit("brush")
+    view = window.image_view
+    view.brush_size = 3
+    viewport = view.viewport()
+    center = QPoint(viewport.width() // 2, viewport.height() // 2)
+    end = center + QPoint(40, 0)
+    qtbot.mousePress(viewport, Qt.MouseButton.LeftButton, pos=center)
+    qtbot.mouseMove(viewport, pos=end)
+    qtbot.mouseRelease(viewport, Qt.MouseButton.LeftButton, pos=end)
+    middle = view.mapToScene(center + QPoint(20, 0))
+    assert not controller.session.sky_mask.allowed_at(middle.x() - 0.5, middle.y() - 0.5)
+    alt = Qt.KeyboardModifier.AltModifier
+    qtbot.mousePress(viewport, Qt.MouseButton.LeftButton, alt, center)
+    qtbot.mouseMove(viewport, pos=end)
+    qtbot.mouseRelease(viewport, Qt.MouseButton.LeftButton, alt, end)
+    assert controller.session.sky_mask.allowed_at(middle.x() - 0.5, middle.y() - 0.5)
+    assert controller.shutdown()
+
+
+def test_brush_size_buttons_and_bracket_shortcuts(qtbot):
+    from PySide6.QtCore import Qt
+
+    window, controller, _ = _brush_window(qtbot)
+    smaller, larger = window.brush_size_buttons
+    assert not larger.isVisible()
+    window.tool_changed.emit("brush")
+    assert smaller.isVisible() and larger.isVisible()
+    view = window.image_view
+    start = view.brush_size
+    larger.click()
+    assert view.brush_size == start * 1.25
+    smaller.click()
+    assert view.brush_size == start
+    window.effect_panel.setFocus()
+    qtbot.keyClick(window, Qt.Key.Key_BracketRight)
+    assert view.brush_size == start * 1.25
+    qtbot.keyClick(window, Qt.Key.Key_BracketLeft)
+    assert view.brush_size == start
+    window.tool_changed.emit("pan")
+    assert not larger.isVisible()
+    assert controller.shutdown()
+
+
+def test_brush_add_and_subtract_buttons_follow_x_shortcut(qtbot):
+    from PySide6.QtCore import Qt
+
+    window, controller, _ = _brush_window(qtbot)
+    add, subtract = window.brush_mode_buttons
+    window.tool_changed.emit("brush")
+    assert add.isVisible() and subtract.isVisible() and add.isChecked()
+    view = window.image_view
+    subtract.click()
+    assert view.brush_restore and subtract.isChecked()
+    view.mask_stroke_started.emit()
+    view.mask_painted.emit(10, 50, 10, 50, 2, view.brush_restore)
+    view.mask_stroke_finished.emit()
+    assert controller.session.sky_mask.allowed_at(10, 50)
+    qtbot.keyClick(window, Qt.Key.Key_X)
+    assert not view.brush_restore and add.isChecked()
+    qtbot.keyClick(window, Qt.Key.Key_X)
+    assert view.brush_restore and subtract.isChecked()
+    window.tool_changed.emit("pan")
+    assert not add.isVisible()
+    assert controller.shutdown()

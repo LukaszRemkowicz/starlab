@@ -119,3 +119,23 @@ def test_undo_after_motionless_slider_press_keeps_history_order():
     s.set_settings(angle(40))
     assert s.undo()
     assert s.settings.primary.angle == 20
+
+
+def test_mask_stroke_is_one_undo_entry_and_leaves_edits_alone():
+    from starlab.domain.sky_mask import SkyMask
+
+    s = session()
+    original = SkyMask(2, np.ones((16, 16), np.uint8), (32, 32))
+    s.set_catalog((), sky_mask=original, remember=False)
+    s.begin_edit()
+    for column in range(3):
+        classes = original.classes.copy()
+        classes[0, : column + 1] = 0
+        s.set_sky_mask(SkyMask(2, classes, (32, 32)), remember=False)
+    assert not s.edited and s.stars == ()
+    painted = s.sky_mask
+    assert painted is not original
+    assert s.undo() and s.sky_mask is original
+    assert not s.undo()
+    assert s.redo() and s.sky_mask is painted
+    assert not s.edited

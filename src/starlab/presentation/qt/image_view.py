@@ -3,12 +3,13 @@
 from dataclasses import dataclass
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
     QDragMoveEvent,
     QDropEvent,
+    QGuiApplication,
     QImage,
     QKeyEvent,
     QMouseEvent,
@@ -59,6 +60,10 @@ class ImageView(QGraphicsView):
     image_clicked = Signal(float, float)
     file_dropped = Signal(str)
     detail_requested = Signal()
+    mask_stroke_started = Signal()
+    mask_painted = Signal(float, float, float, float, float, bool)
+    mask_stroke_finished = Signal()
+    brush_mode_changed = Signal(bool)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         """Create GUI-owned graphics items and debounce detail requests during navigation."""
@@ -89,6 +94,12 @@ class ImageView(QGraphicsView):
         self.fitted = True
         self.has_image = False
         self._space_pan = False
+        self.brush_size: float = 30
+        self.brush_restore = False
+        self._stroke_restore: bool | None = None
+        self._stroke_last: tuple[float, float] | None = None
+        self._pointer: QPointF | None = None
+        self.viewport().setMouseTracking(True)
 
     def capture_state(self) -> ViewState:
         """Retain both image layers and navigation before showing an import thumbnail."""
@@ -216,6 +227,25 @@ class ImageView(QGraphicsView):
         else:
             self._queue_detail()
 
+    def _image_point(self, event: QMouseEvent) -> tuple[float, float]:
+        """Map a mouse event to full-image coordinates using the star-tool convention."""
+        point: QPointF = self.mapToScene(event.position().toPoint())
+        return point.x() - 0.5, point.y() - 0.5
+
+    def _brush_restores(self) -> bool:
+        """Return whether the brush currently restores sky, including the Alt inversion."""
+        if self._stroke_restore is not None:
+            return self._stroke_restore
+        alt: bool = bool(QGuiApplication.keyboardModifiers() & Qt.KeyboardModifier.AltModifier)
+        return self.brush_restore != alt
+
+    def _paint_segment(self, end: tuple[float, float]) -> None:
+        """Emit one brush segment from the previous stroke point to end."""
+        start: tuple[float, float] = self._stroke_last or end
+        radius: float = self.brush_size / max(self.transform().m11(), 0.01)
+        self.mask_painted.emit(*start, *end, radius, bool(self._stroke_restore))
+        self._stroke_last = end
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
         """Emit source coordinates for editing tools or delegate pan gestures."""
         if (
@@ -224,18 +254,66 @@ class ImageView(QGraphicsView):
             and not self._space_pan
             and event.button() == Qt.MouseButton.LeftButton
         ):
-            point: QPointF = self.mapToScene(event.position().toPoint())
-            if self.sceneRect().contains(point):
-                self.image_clicked.emit(max(0, point.x() - 0.5), max(0, point.y() - 0.5))
+            if self.tool == "brush":
+                alt: bool = bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
+                self._stroke_restore = self.brush_restore != alt
+                self._stroke_last = None
+                self.mask_stroke_started.emit()
+                self._paint_segment(self._image_point(event))
+            else:
+                point: QPointF = self.mapToScene(event.position().toPoint())
+                if self.sceneRect().contains(point):
+                    self.image_clicked.emit(max(0, point.x() - 0.5), max(0, point.y() - 0.5))
             event.accept()
         else:
             super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        """Extend a brush stroke and track the brush cursor."""
+        self._pointer = event.position()
+        if self.tool == "brush":
+            self.viewport().update()
+        if self._stroke_restore is not None:
+            self._paint_segment(self._image_point(event))
+            event.accept()
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        """Finish a brush stroke or delegate to panning."""
+        if self._stroke_restore is not None and event.button() == Qt.MouseButton.LeftButton:
+            self._stroke_restore = None
+            self._stroke_last = None
+            self.mask_stroke_finished.emit()
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        """Hide the brush circle when the pointer leaves."""
+        self._pointer = None
+        self.viewport().update()
+        super().leaveEvent(event)
+
+    def resize_brush(self, factor: float) -> None:
+        """Scale the on-screen brush radius within its supported range."""
+        self.brush_size = min(400, max(3, self.brush_size * factor))
+        self.viewport().update()
+
+    def set_brush_restore(self, restore: bool) -> None:
+        """Select whether the brush adds foreground mask or subtracts it back to sky."""
+        if restore != self.brush_restore:
+            self.brush_restore = restore
+            self.brush_mode_changed.emit(restore)
+            self.viewport().update()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         """Temporarily enable hand panning while Space is held."""
         if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
             self._space_pan = True
             self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+        elif self.tool == "brush" and event.key() == Qt.Key.Key_Alt:
+            self.viewport().update()
         else:
             super().keyPressEvent(event)
 
@@ -244,12 +322,22 @@ class ImageView(QGraphicsView):
         if event.key() == Qt.Key.Key_Space:
             self._space_pan = False
             self.set_tool(self.tool)
+        elif event.key() == Qt.Key.Key_Alt:
+            self.viewport().update()
         else:
             super().keyReleaseEvent(event)
 
     def drawForeground(self, painter: QPainter, rect: QRectF | QRect) -> None:
         """Draw visible and hidden catalog markers at their full-image pixel centers."""
         rect = QRectF(rect)
+        if self.tool == "brush" and self._pointer is not None:
+            circle: QPen = QPen(QColor("#5aa8ff" if self._brush_restores() else "#ff6b5a"), 1.5)
+            circle.setCosmetic(True)
+            painter.setPen(circle)
+            radius_scene: float = self.brush_size / max(self.transform().m11(), 0.01)
+            painter.drawEllipse(
+                self.mapToScene(self._pointer.toPoint()), radius_scene, radius_scene
+            )
         if not self.show_centers:
             return
         pen: QPen = QPen(QColor("#87b8ff"), 1)
