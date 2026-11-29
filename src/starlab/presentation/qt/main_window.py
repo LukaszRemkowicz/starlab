@@ -316,6 +316,45 @@ class MainWindow(QMainWindow):
         button.clicked.connect(callback)
         return button
 
+    def _brush_controls(self, box: QHBoxLayout) -> None:
+        """Add mask brush mode and size buttons, visible only while the brush is selected."""
+        self.brush_mode_buttons: list[QToolButton] = []
+        mode_group: QButtonGroup = QButtonGroup(self)
+        for name, label, restore in [
+            ("brush-add", "Add to mask: paint foreground (X toggles, hold Alt to invert)", False),
+            ("brush-subtract", "Subtract from mask: restore sky (X toggles)", True),
+        ]:
+
+            def select_mode(checked: bool = False, value: bool = restore) -> None:
+                """Apply the captured brush mode independently of Qt's checked argument."""
+                self.image_view.set_brush_restore(value)
+
+            button = self._tool_button(name, label, select_mode)
+            button.setCheckable(True)
+            button.setChecked(not restore)
+            button.setVisible(False)
+            mode_group.addButton(button)
+            self.brush_mode_buttons.append(button)
+            box.addWidget(button)
+        self.image_view.brush_mode_changed.connect(
+            lambda restore: self.brush_mode_buttons[int(restore)].setChecked(True)
+        )
+        self.brush_size_buttons: list[QToolButton] = []
+        for name, label, factor in [
+            ("brush-smaller", "Smaller brush ([)", 1 / 1.25),
+            ("brush-larger", "Larger brush (])", 1.25),
+        ]:
+
+            def resize(checked: bool = False, scale: float = factor) -> None:
+                """Resize by the captured factor independently of Qt's checked argument."""
+                self.image_view.resize_brush(scale)
+
+            button = self._tool_button(name, label, resize)
+            button.setVisible(False)
+            self.brush_size_buttons.append(button)
+            box.addWidget(button)
+        self.tool_changed.connect(self._show_brush_controls)
+
     def _toolbar(self) -> QFrame:
         """Build catalog tools, navigation actions and display-mode selectors."""
         hud: QFrame = QFrame()
@@ -332,6 +371,11 @@ class MainWindow(QMainWindow):
             ("edit", "select", "Edit star"),
             ("add", "add", "Add star"),
             ("hide", "hide", "Hide / show star"),
+            (
+                "brush",
+                "brush",
+                "Mask brush — add or subtract foreground; X toggles, Alt inverts; [ ]: size",
+            ),
         ]:
 
             def select_tool(checked: bool = False, tool: str = key) -> None:
@@ -343,6 +387,7 @@ class MainWindow(QMainWindow):
             button.setChecked(key == "pan")
             self.tool_group.addButton(button)
             box.addWidget(button)
+        self._brush_controls(box)
         for text, callback in [
             ("−", lambda: self.image_view.zoom_by(1 / 1.2)),
             ("+", lambda: self.image_view.zoom_by(1.2)),
@@ -362,7 +407,7 @@ class MainWindow(QMainWindow):
             button.clicked.connect(callback)
             box.addWidget(button)
         self.mask_button = self._tool_button(
-            "mask", "Show / hide foreground mask (view only)", self._toggle_mask
+            "mask", "Show / hide foreground mask", self._toggle_mask
         )
         self.mask_button.setCheckable(True)
         box.addWidget(self.mask_button)
@@ -438,7 +483,7 @@ class MainWindow(QMainWindow):
         self.centers = QCheckBox("Show star centers")
         box.addWidget(self.centers)
         hint: QLabel = QLabel(
-            "Primary and Secondary have separate tabs under Spikes. Advanced reveals all controls.\n\nForeground is excluded automatically. The mask icon shows blue sky, red foreground and yellow uncertain areas. Multiscale also detects broader stars."
+            "Primary and Secondary have separate tabs under Spikes. Advanced reveals all controls.\n\nForeground is excluded automatically; the mask brush corrects it. The mask icon shows blue sky, red foreground and yellow uncertain areas. Multiscale also detects broader stars."
         )
         hint.setWordWrap(True)
         hint.setObjectName("muted")
@@ -587,16 +632,28 @@ class MainWindow(QMainWindow):
             self.view_combo.setCurrentIndex(self.view_combo.findData(mode))
         self.view_changed.emit(mode)
 
+    def _show_brush_controls(self, tool: str) -> None:
+        """Show brush mode and size buttons only while the mask brush is selected."""
+        for button in self.brush_mode_buttons + self.brush_size_buttons:
+            button.setVisible(tool == "brush")
+
     def _shortcuts(self) -> None:
         """Bind standard platform shortcuts to the same actions as the visible controls."""
         for title, shortcut, callback in [
-            ("Open", QKeySequence.StandardKey.Open, self.choose_open),
-            ("Export", QKeySequence.StandardKey.SaveAs, self.choose_export),
-            ("Undo", QKeySequence.StandardKey.Undo, self.undo_requested.emit),
-            ("Redo", QKeySequence.StandardKey.Redo, self.redo_requested.emit),
+            ("Open", QKeySequence(QKeySequence.StandardKey.Open), self.choose_open),
+            ("Export", QKeySequence(QKeySequence.StandardKey.SaveAs), self.choose_export),
+            ("Undo", QKeySequence(QKeySequence.StandardKey.Undo), self.undo_requested.emit),
+            ("Redo", QKeySequence(QKeySequence.StandardKey.Redo), self.redo_requested.emit),
+            ("Smaller brush", QKeySequence("["), lambda: self.image_view.resize_brush(1 / 1.25)),
+            ("Larger brush", QKeySequence("]"), lambda: self.image_view.resize_brush(1.25)),
+            (
+                "Toggle brush add/subtract",
+                QKeySequence("X"),
+                lambda: self.image_view.set_brush_restore(not self.image_view.brush_restore),
+            ),
         ]:
             action: QAction = QAction(title, self)
-            action.setShortcut(QKeySequence(shortcut))
+            action.setShortcut(shortcut)
             action.triggered.connect(callback)
             self.addAction(action)
 

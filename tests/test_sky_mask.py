@@ -213,3 +213,41 @@ def test_streamed_build_matches_whole_image_reference(shape, batch_size):
     expected = _whole_image_reference(reduced, network)
     np.testing.assert_array_equal(mask.classes[: expected.shape[0], : expected.shape[1]], expected)
     assert {*np.unique(expected)} > {FOREGROUND, SKY}
+
+
+def _grid(value=SKY):
+    return SkyMask(4, np.full((5, 6), value, np.uint8), (20, 24))
+
+
+def test_painted_dot_paints_containing_cell_even_for_tiny_radius():
+    mask = _grid()
+    out = mask.painted((9.0, 5.0), (9.0, 5.0), 0.1, FOREGROUND)
+    expected = np.full((5, 6), SKY, np.uint8)
+    expected[1, 2] = FOREGROUND
+    np.testing.assert_array_equal(out.classes, expected)
+    assert out.cell_px == 4 and out.shape == (20, 24)
+    assert (mask.classes == SKY).all()  # original untouched
+
+
+def test_painted_segment_and_radius_respect_cell_centers():
+    mask = _grid()
+    out = mask.painted((2.0, 10.0), (22.0, 10.0), 2.0, FOREGROUND)
+    # Row 2 centers at y=10; rows 1 and 3 centers at y=6 and 14 are 4 px away.
+    assert (out.classes[2] == FOREGROUND).all()
+    assert (out.classes[[0, 1, 3, 4]] == SKY).all()
+    wide = mask.painted((2.0, 10.0), (22.0, 10.0), 4.0, FOREGROUND)
+    assert (wide.classes[1:4] == FOREGROUND).all() and (wide.classes[[0, 4]] == SKY).all()
+
+
+def test_painted_restores_sky_and_clips_outside_image():
+    mask = _grid(FOREGROUND)
+    out = mask.painted((-50.0, -50.0), (2.0, 2.0), 3.0, SKY)
+    assert out.classes[0, 0] == SKY and (out.classes != SKY).sum() == 29
+    assert mask.painted((-50.0, -50.0), (-40.0, -40.0), 3.0, SKY) is mask
+    assert mask.painted((500.0, 500.0), (900.0, 900.0), 3.0, SKY) is mask
+
+
+def test_painted_rejects_unknown_and_invalid_labels():
+    for label in (UNKNOWN, 7):
+        with pytest.raises(ValueError):
+            _grid().painted((1, 1), (1, 1), 1, label)

@@ -93,6 +93,17 @@ class Session:
         self.settings = settings
         self._changed()
 
+    def set_sky_mask(self, mask: SkyMask, remember: bool = True) -> None:
+        """Apply a corrected mask, optionally recording one undo snapshot."""
+        if mask is self.sky_mask:
+            return
+        if self._gesture_start is not None:
+            self._remember(self._gesture_start)
+        elif remember:
+            self._remember()
+        self.sky_mask = mask
+        self._changed()
+
     def begin_edit(self) -> None:
         """Hold the pre-gesture state; it enters history only once the gesture changes settings."""
         self._gesture_start = self._state()
