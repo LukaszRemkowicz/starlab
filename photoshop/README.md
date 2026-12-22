@@ -5,11 +5,16 @@ A small C++ filter plug-in (Filter > Star Effects Lab > Star Effects Lab...). It
 and copies the result back when you press Apply. Pixels never touch the disk. The block layout is defined by
 `src/starlab/infrastructure/photoshop_bridge.py`.
 
-Protocol v2 (little-endian): 64-byte header `SELB`, version (2), width, height, channels, depth, white code,
-status (offset 28), mode (offset 32: 0 window, 1 repeat), settings length (offset 36); then the pixels; then a
-fixed 65536-byte settings area holding UTF-8 JSON (detection + effect settings). After a successful Apply the
+Protocol v3 (little-endian): 64-byte header `SELB`, version (3), width, height, channels, depth, white code,
+status (offset 28), mode (offset 32: 0 window, 1 repeat), settings length (offset 36), profile length (offset 40); then the pixels;
+then a fixed 65536-byte settings area holding UTF-8 JSON (detection + effect settings); then the document's ICC
+profile (up to 4 MiB, 0 bytes = none; the plug-in sends it when Photoshop provides one). After a successful Apply the
 plug-in keeps that JSON in the filter's `parameters` handle; Filter > Last Filter (Cmd/Ctrl+F) then starts the app
 in repeat mode, which re-applies the stored settings with no window.
+
+Color: an RGB layer whose document has an ICC profile is edited in that profile's own primaries and written back
+the same way, so colors are not changed. A profile the app cannot use (LUT-based, or a Grayscale layer) is
+reported in the status note and sRGB is assumed; no profile also means sRGB.
 
 ## Build
 

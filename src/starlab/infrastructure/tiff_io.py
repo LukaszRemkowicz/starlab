@@ -59,6 +59,7 @@ def _profile_characteristics(profile: bytes) -> tuple[bytes, dict[bytes, bytes]]
         b"lumi",
         b"meas",
         b"tech",
+        b"mmod",
     ):
         tags.pop(metadata, None)
     # Version, class, RGB/PCS signatures and PCS illuminant affect interpretation.
@@ -207,6 +208,7 @@ class IccConversion:
     name: str
     curves: tuple[bytes, bytes, bytes]
     matrix: tuple[tuple[float, ...], ...]
+    profile: bytes = b""  # the ICC bytes this conversion describes
 
     def tables(self, maximum: int) -> FloatArray:
         """Return per-channel code-to-linear tables, one row per channel."""
@@ -225,7 +227,10 @@ class IccConversion:
 
 
 def _matrix_conversion(
-    name: str, characteristics: ProfileCharacteristics, reference: ProfileCharacteristics
+    name: str,
+    characteristics: ProfileCharacteristics,
+    reference: ProfileCharacteristics,
+    profile: bytes = b"",
 ) -> IccConversion:
     """Describe a pure matrix/TRC RGB profile as a conversion to sRGB, or raise ValueError."""
     header, tags = characteristics
@@ -254,7 +259,24 @@ def _matrix_conversion(
     curves: tuple[bytes, bytes, bytes] = (tags[b"rTRC"], tags[b"gTRC"], tags[b"bTRC"])
     for curve in curves:
         _evaluate_curve(curve, np.zeros(1))  # reject malformed curves now, not during decode
-    return IccConversion(name, curves, tuple(tuple(float(v) for v in row) for row in matrix))
+    return IccConversion(
+        name, curves, tuple(tuple(float(v) for v in row) for row in matrix), profile
+    )
+
+
+@lru_cache(maxsize=8)
+def _conversion_of(profile: bytes) -> IccConversion:
+    """Parse a matrix/TRC RGB profile into its sRGB conversion, or raise ValueError."""
+    reference: bytes = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    name: str = ImageCms.getProfileName(ImageCms.ImageCmsProfile(io.BytesIO(profile))).strip()
+    return _matrix_conversion(
+        name, _profile_characteristics(profile), _profile_characteristics(reference), profile
+    )
+
+
+def srgb_matrix(profile: bytes) -> FloatArray:
+    """Return the 3x3 matrix taking linear values in `profile`'s primaries to linear sRGB."""
+    return np.array(_conversion_of(profile).matrix, np.float32)
 
 
 def _check_profile(profile: bytes | None, rgb: bool) -> tuple[str, IccConversion | None]:
@@ -286,16 +308,12 @@ def _check_profile(profile: bytes | None, rgb: bool) -> tuple[str, IccConversion
     if rgb:
         try:
             conversion: IccConversion = _matrix_conversion(
-                name, characteristics, reference_characteristics
+                name, characteristics, reference_characteristics, profile
             )
         except ValueError:
             pass  # LUT, unknown-tag or malformed profiles fall through to the strict rejection
         else:
-            return (
-                f"Converted from '{name}' to sRGB (relative colorimetric); "
-                "colors outside sRGB were clipped.",
-                conversion,
-            )
+            return f"Kept in '{name}' colors.", conversion
     raise ValueError(
         f"Profile '{name}' is not supported by this prototype's strict ICC check. "
         "Convert to sRGB in your editor, then export an untagged RGB TIFF. "
@@ -318,8 +336,33 @@ def _alpha_note(page: TiffPage, extras: tuple[int, ...]) -> str:
     return " Alpha channel ignored; export has no alpha." if extras else ""
 
 
+def _unmarked_srgb(page: TiffPage) -> bool:
+    """Whether an untagged file's EXIF ColorSpace says "not sRGB" (65535, as Photoshop writes)."""
+    exif: TiffTag | None = page.tags.get("ExifTag")
+    value: object = exif.value if exif else None
+    return isinstance(value, dict) and value.get("ColorSpace") == 65535
+
+
+def _page_color(
+    page: TiffPage, profile: bytes | None, untagged: bytes
+) -> tuple[str, IccConversion | None]:
+    """Describe the page's color: its profile, or the assumed space of an untagged RGB file."""
+    rgb: bool = page.photometric == 2
+    if profile is None and rgb and untagged:
+        assumed: IccConversion | None = _check_profile(untagged, True)[1]  # None for plain sRGB
+        if assumed is not None:
+            return f"Untagged image: '{assumed.name}' assumed.", assumed
+    note, conversion = _check_profile(profile, rgb)
+    if profile is None and rgb and _unmarked_srgb(page):
+        note = (
+            "Untagged image: sRGB assumed. The file was saved without its color profile "
+            "and is marked as not sRGB; choose its real space with the Untagged control."
+        )
+    return note, conversion
+
+
 def _validated_page(
-    tiff_file: tifffile.TiffFile,
+    tiff_file: tifffile.TiffFile, untagged: bytes = b""
 ) -> tuple[tifffile.TiffPage, str, IccConversion | None]:
     """Accept one supported page and describe its validated color interpretation."""
     if len(tiff_file.pages) != 1:
@@ -349,7 +392,7 @@ def _validated_page(
     if min(page.imagelength, page.imagewidth) < 2:
         raise ValueError("Expected an image of at least 2 × 2 pixels.")
     tag: TiffTag | None = page.tags.get(34675)
-    note, conversion = _check_profile(tag.value if tag else None, page.photometric == 2)
+    note, conversion = _page_color(page, tag.value if tag else None, untagged)
     return page, note + _alpha_note(page, extras), conversion
 
 
@@ -560,12 +603,21 @@ def _convert_integer_image(
     cancel: Event | None,
     block: int = ROWS_PER_BLOCK,
     conversion: IccConversion | None = None,
+    keep_primaries: bool = False,
 ) -> ImageFrame:
-    """Convert encoded row bands in cancellable strips, then transfer buffer ownership."""
+    """Convert encoded row bands in cancellable strips, then transfer buffer ownership.
+
+    With `keep_primaries` a conversion only decodes its tone curves: pixels stay in the
+    profile's own primaries and the frame carries the profile. Otherwise they go to sRGB.
+    """
     normalized: FloatArray = np.empty(shape, np.float32)
     table: FloatArray = _integer_transfer(maximum)
     tables: FloatArray | None = conversion.tables(maximum) if conversion else None
-    matrix: FloatArray | None = np.array(conversion.matrix, np.float32) if conversion else None
+    matrix: FloatArray | None = (
+        (np.eye(3, dtype=np.float32) if keep_primaries else np.array(conversion.matrix, np.float32))
+        if conversion
+        else None
+    )
     for row in range(0, shape[0], block):
         check_cancel(cancel)
         source: EncodedPixels = read_rows(row, min(row + block, shape[0]))
@@ -579,15 +631,21 @@ def _convert_integer_image(
         path.name,
         "linear-srgb",
         note,
+        conversion.profile if conversion and keep_primaries else b"",
     )
 
 
-def read_tiff(path: Path | str, cancel: Event | None = None) -> ImageFrame:
-    """Read one TIFF into immutable working pixels, validating format and ICC first."""
+def read_tiff(
+    path: Path | str, cancel: Event | None = None, *, untagged: bytes = b""
+) -> ImageFrame:
+    """Read one TIFF into immutable working pixels, validating format and ICC first.
+
+    `untagged` is the ICC profile assumed for an RGB file without one (b"" is sRGB).
+    """
     check_cancel(cancel)
     path = Path(path)
     with tifffile.TiffFile(path) as tiff_file:
-        page, note, conversion = _validated_page(tiff_file)
+        page, note, conversion = _validated_page(tiff_file, untagged)
         with EncodedRows(page) as reader:
             shape: tuple[int, int, int] = (reader.height, reader.width, reader.channels)
             return _convert_integer_image(
@@ -598,6 +656,7 @@ def read_tiff(path: Path | str, cancel: Event | None = None) -> ImageFrame:
                 note,
                 cancel,
                 conversion=conversion,
+                keep_primaries=True,
             )
 
 
@@ -607,7 +666,7 @@ def _slice_rows(array: EncodedPixels) -> Callable[[int, int], EncodedPixels]:
 
 
 def read_tiff_preview(
-    path: Path | str, cancel: Event | None = None, max_edge: int = 1600
+    path: Path | str, cancel: Event | None = None, max_edge: int = 1600, *, untagged: bytes = b""
 ) -> tuple[ImageFrame, float, int, int]:
     """Return a quick strided preview, scale, original width and original height.
 
@@ -621,7 +680,7 @@ def read_tiff_preview(
         raise ValueError("Preview edge must be at least two pixels.")
     path = Path(path)
     with tifffile.TiffFile(path) as tiff_file:
-        page, note, conversion = _validated_page(tiff_file)
+        page, note, conversion = _validated_page(tiff_file, untagged)
         width, height = page.imagewidth, page.imagelength
         stride: int = max(1, (max(width, height) + max_edge - 1) // max_edge)
         with EncodedRows(page) as reader:
@@ -664,8 +723,19 @@ def read_tiff_preview(
                 cancel,
                 block,
                 conversion,
+                True,
             )
             return frame, 1 / stride, width, height
+
+
+@lru_cache(maxsize=4)
+def _inverse_curves(profile: bytes) -> tuple[DoubleArray, DoubleArray]:
+    """Return per-channel linear values (monotone) at every 16-bit code, and those codes (0..1)."""
+    codes: DoubleArray = np.arange(65536, dtype=np.float64) / 65535
+    linear: DoubleArray = np.stack(
+        [np.maximum.accumulate(_evaluate_curve(c, codes)) for c in _conversion_of(profile).curves]
+    )
+    return linear, codes
 
 
 def _encoded_rows(
@@ -673,6 +743,7 @@ def _encoded_rows(
     shape: tuple[int, ...],
     cancel: Event | None,
     maximum: int = 65535,
+    profile: bytes = b"",
 ) -> Iterator[NDArray[np.uint16]]:
     """Validate and encode float bands, yielding one uint16 row (codes 0..maximum) at a time."""
     bands: Iterable[Pixels] = (
@@ -689,7 +760,14 @@ def _encoded_rows(
         if not np.isfinite(band).all() or band.min() < 0:
             raise ValueError("Invalid output pixels.")
         for start in range(0, band.shape[0], ROWS_PER_BLOCK):
-            encoded: FloatArray = linear_to_srgb(band[start : start + ROWS_PER_BLOCK])
+            part: Pixels = band[start : start + ROWS_PER_BLOCK]
+            if profile and shape[2] == 3:
+                linear, codes = _inverse_curves(profile)
+                encoded: FloatArray = np.stack(
+                    [np.interp(part[..., c], linear[c], codes) for c in range(3)], axis=-1
+                ).astype(np.float32)
+            else:
+                encoded = linear_to_srgb(part)
             block: NDArray[np.uint16] = np.rint(np.clip(encoded, 0, 1) * maximum).astype(np.uint16)
             yield from (block if shape[2] == 3 else block[..., 0])
         written += band.shape[0]
@@ -721,7 +799,9 @@ def write_tiff(
     check_cancel(cancel)
     rgb: bool = shape[2] == 3
     profile: bytes | None = (
-        ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes() if rgb else None
+        (frame.profile or ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes())
+        if rgb
+        else None
     )
     tags: list[tuple[int, str, int, bytes, bool]] = (
         [(34675, "B", len(profile), profile, False)] if profile else []
@@ -732,7 +812,7 @@ def write_tiff(
     try:
         tifffile.imwrite(
             temporary,
-            _encoded_rows(pixels, shape, cancel),
+            _encoded_rows(pixels, shape, cancel, profile=frame.profile if rgb else b""),
             shape=shape if rgb else shape[:2],
             dtype=np.uint16,
             photometric="rgb" if rgb else "minisblack",

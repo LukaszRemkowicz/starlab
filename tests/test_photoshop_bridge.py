@@ -35,18 +35,19 @@ def make_block():
         samples=None,
         header=None,
         extra=SETTINGS_CAPACITY,
+        profile=b"",
     ):
         dtype = np.uint8 if depth == 8 else np.uint16
         if samples is None:
             samples = np.random.default_rng(1).integers(
                 0, maximum + 1, (height, width, channels), dtype=dtype
             )
-        size = 64 + samples.nbytes + extra
+        size = 64 + samples.nbytes + extra + len(profile)
         block = SharedMemory(name="selb" + uuid.uuid4().hex[:12], create=True, size=size)
         created.append(block)
         fields = {
             "magic": b"SELB",
-            "version": 2,
+            "version": 3,
             "width": width,
             "height": height,
             "channels": channels,
@@ -55,6 +56,7 @@ def make_block():
             "status": 0,
             "mode": 0,
             "length": 0,
+            "profile_length": len(profile),
         } | (header or {})
         struct.pack_into(
             "<4s9I",
@@ -65,7 +67,10 @@ def make_block():
                 for k in "magic version width height channels depth maximum status mode length".split()
             ],
         )
+        struct.pack_into("<I", block.buf, 40, fields["profile_length"])
         block.buf[64 : 64 + samples.nbytes] = samples.tobytes()
+        start = 64 + samples.nbytes + SETTINGS_CAPACITY
+        block.buf[start : start + len(profile)] = profile
         return block, samples
 
     def attach(block):
@@ -102,7 +107,7 @@ def test_round_trip_is_exact(make_block, depth, maximum, channels):
     ("header", "message"),
     [
         ({"magic": b"XXXX"}, "signature"),
-        ({"version": 1}, "version"),
+        ({"version": 2}, "version"),
         ({"mode": 2}, "mode"),
         ({"mode": 1}, "settings length"),  # repeat without settings
         ({"length": SETTINGS_CAPACITY + 1}, "settings length"),
@@ -113,12 +118,60 @@ def test_round_trip_is_exact(make_block, depth, maximum, channels):
         ({"width": 1}, "2 × 2"),
         ({"status": 1}, "fresh"),
         ({"width": 400}, "smaller"),
+        ({"profile_length": 4 * 1024 * 1024 + 1}, "profile length"),
+        ({"profile_length": 1 << 20}, "smaller"),  # claims bytes beyond the block
     ],
 )
 def test_header_validation(make_block, header, message):
     block, _ = make_block(header=header)
     with pytest.raises(ValueError, match=message):
         PhotoshopBridge(block.name)
+
+
+def _prophoto() -> bytes:
+    from PySide6.QtGui import QColorSpace
+
+    return bytes(QColorSpace(QColorSpace.NamedColorSpace.ProPhotoRgb).iccProfile())
+
+
+def test_no_profile_keeps_the_srgb_assumption(make_block):
+    block, _ = make_block()
+    frame = make_block.attach(block).read()
+    assert frame.profile == b"" and "sRGB assumed" in frame.note
+
+
+@pytest.mark.parametrize(("depth", "maximum", "tolerance"), [(8, 255, 1), (16, 32768, 1)])
+def test_prophoto_profile_keeps_primaries_and_round_trips(make_block, depth, maximum, tolerance):
+    profile = _prophoto()
+    block, samples = make_block(depth=depth, maximum=maximum, profile=profile)
+    bridge = make_block.attach(block)
+    frame = bridge.read()
+    assert frame.profile == profile
+    assert bridge.read_preview()[0].profile == profile
+    bridge.write(None, frame, frame.pixels)
+    delta = np.abs(_codes(block, samples).astype(int) - samples.astype(int))
+    assert delta.max() <= tolerance and bridge.status == 1
+
+
+def test_srgb_profile_behaves_as_untagged(make_block):
+    from PIL import ImageCms
+
+    profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    block, samples = make_block(profile=profile)
+    bridge = make_block.attach(block)
+    frame = bridge.read()
+    assert frame.profile == b"" and "Embedded sRGB profile" in frame.note
+    bridge.write(None, frame, frame.pixels)
+    assert np.array_equal(_codes(block, samples), samples)
+
+
+def test_garbage_and_grayscale_profiles_fall_back_to_srgb(make_block):
+    block, _ = make_block(profile=b"not an icc profile")
+    frame = make_block.attach(block).read()
+    assert frame.profile == b"" and "not supported" in frame.note
+    block, _ = make_block(channels=1, profile=_prophoto())
+    frame = make_block.attach(block).read()
+    assert frame.profile == b"" and "ProPhoto" in frame.note and "not supported" in frame.note
 
 
 def test_block_without_settings_area_is_rejected(make_block):

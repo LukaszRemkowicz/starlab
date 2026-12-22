@@ -11,7 +11,8 @@ from threading import Event, Thread
 from typing import TYPE_CHECKING, Literal
 
 from .application.use_cases import ImageServices
-from .domain.imaging import check_cancel
+from .domain.effects.meteor_detection import detect_meteors
+from .domain.imaging import ImageFrame, check_cancel
 from .infrastructure.photoshop_bridge import LAYER_NAME, PhotoshopBridge
 from .infrastructure.preset_json import load_preset, save_preset
 from .infrastructure.tiff_io import read_tiff, read_tiff_preview, write_tiff
@@ -24,17 +25,43 @@ PREPARE = "import sys; from starlab.preparation import main; main(sys.argv[1:])"
 PREPARATION_WAIT_LIMIT = 120.0
 
 
-def create_services(*, sky_mask: bool, bridge: PhotoshopBridge | None = None) -> ImageServices:
+def _untagged_readers(
+    preference: Callable[[], str],
+) -> tuple[Callable[..., ImageFrame], Callable[..., tuple[ImageFrame, float, int, int]]]:
+    """Wrap the TIFF readers so each call uses the color space currently chosen for untagged files."""
+    from .presentation.qt.color import untagged_profile
+
+    def read(path: Path | str, cancel: Event | None = None) -> ImageFrame:
+        return read_tiff(path, cancel, untagged=untagged_profile(preference()))
+
+    def read_preview(
+        path: Path | str, cancel: Event | None = None, max_edge: int = 1600
+    ) -> tuple[ImageFrame, float, int, int]:
+        return read_tiff_preview(path, cancel, max_edge, untagged=untagged_profile(preference()))
+
+    return read, read_preview
+
+
+def create_services(
+    *,
+    sky_mask: bool,
+    bridge: PhotoshopBridge | None = None,
+    untagged: Callable[[], str] | None = None,
+) -> ImageServices:
     """Build the image services shared by the window and background preparation.
 
     With a Photoshop bridge, pixels come from and go to its shared memory; there is no
     encoded source file, so the sky mask is built from the decoded frame instead.
+    `untagged` names the color space assumed for files without a profile (see
+    presentation.qt.color); it is read at every open.
     """
     services: ImageServices = (
         ImageServices(read_tiff, write_tiff, read_preview=read_tiff_preview)
         if bridge is None
         else ImageServices(bridge.read, bridge.write, read_preview=bridge.read_preview)
     )
+    if bridge is None and untagged is not None:
+        services.read, services.read_preview = _untagged_readers(untagged)
     if sky_mask:
         from .infrastructure.sky_mask import SkyMaskService
 
@@ -55,7 +82,11 @@ def repeat_last(services: ImageServices, bridge: PhotoshopBridge) -> None:
     frame, _ = services.open_image(path)
     mask = services.sky_mask(frame, None, None) if services.sky_mask is not None else None
     stars = services.analyze(frame, None, detection, None, sky_mask=mask)
-    services.export(path, frame, stars, effects, False, None, None, sky_mask=mask)
+    if effects.meteor.enabled:
+        meteors = detect_meteors(frame.pixels, mask)
+        services.export(path, frame, stars, effects, False, None, None, mask, meteors)
+    else:
+        services.export(path, frame, stars, effects, False, None, None, sky_mask=mask)
 
 
 def create_window(
@@ -76,7 +107,9 @@ def create_window(
     gpu: bool = backend == "gpu" or (
         backend == "auto" and QGuiApplication.platformName() != "offscreen"
     )
-    services: ImageServices = create_services(sky_mask=gpu, bridge=bridge)
+    services: ImageServices = create_services(
+        sky_mask=gpu, bridge=bridge, untagged=window.untagged_key
+    )
     if gpu:
         from .infrastructure.gpu_preview import GpuPreviewRenderer
 

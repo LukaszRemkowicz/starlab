@@ -19,6 +19,7 @@ from .infrastructure.desktop_identity import set_process_identity
 from .infrastructure.diagnostics import DiagnosticsUnavailable, application_diagnostics
 from .kernel_bundle import install
 from .presentation.qt.branding import APPLICATION_ID, configure_application
+from .presentation.qt.color import DISPLAY_SPACE
 
 if TYPE_CHECKING:
     from .infrastructure.photoshop_bridge import PhotoshopBridge
@@ -146,9 +147,9 @@ def main() -> int:
     )
     args: argparse.Namespace = parser.parse_args()
     set_process_identity(APPLICATION_ID)
-    # Previews hold sRGB pixels; tag windows so wide-gamut displays (Display P3) convert them.
+    # Pixmaps are converted to DISPLAY_SPACE; tag windows so the display converts them.
     surface: QSurfaceFormat = QSurfaceFormat.defaultFormat()
-    surface.setColorSpace(QColorSpace(QColorSpace.NamedColorSpace.SRgb))
+    surface.setColorSpace(QColorSpace(DISPLAY_SPACE))
     QSurfaceFormat.setDefaultFormat(surface)
     app: QApplication = QApplication(sys.argv[:1])
     configure_application(app)

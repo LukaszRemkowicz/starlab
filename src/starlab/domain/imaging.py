@@ -50,6 +50,8 @@ class ImageFrame:
     name: str = "Untitled"
     color_space: str = "linear-srgb"
     note: str = ""
+    # ICC bytes of the working primaries; b"" means sRGB.
+    profile: bytes = b""
 
     def __post_init__(self) -> None:
         """Validate working-space values and take an independent read-only copy."""
@@ -65,7 +67,7 @@ class ImageFrame:
 
     @classmethod
     def _from_owned_validated(
-        cls, pixels: Pixels, name: str, color_space: str, note: str
+        cls, pixels: Pixels, name: str, color_space: str, note: str, profile: bytes = b""
     ) -> "ImageFrame":
         """Transfer an exclusively owned, validated reader buffer without a copy.
 
@@ -92,6 +94,7 @@ class ImageFrame:
             ("name", name),
             ("color_space", color_space),
             ("note", note),
+            ("profile", profile),
         ):
             object.__setattr__(frame, key, value)
         return frame

@@ -597,21 +597,17 @@ def calibrate_sources(
     sky_mask: SkyMask | None = None,
     cancel: Event | None = None,
 ) -> tuple[Star, ...]:
-    """Measure original pixels and normalize catalogue colors, strengths and filter profiles."""
+    """Measure original pixels for the Soft filter: source profiles, peaks and halo weights.
+
+    The detector's colours and brightness are kept: effects are weighted by them, like the
+    original filter's, whose star table they reproduce. Aperture flux here would overweight
+    faint wide stars, and luminance normalization would overweight coloured ones.
+    """
     started: float = perf_counter()
     measured: DoubleArray = _measure_sources(frame, stars, sky_mask=sky_mask, cancel=cancel)
     if not stars:
         return stars
     signals: DoubleArray = measured[:, 0]
-    colors: DoubleArray = np.maximum(measured[:, 1:4], 0)
-    luminance: DoubleArray = colors @ np.array(LUMA)
-    colors = np.divide(
-        colors, luminance[:, None], out=np.ones_like(colors), where=luminance[:, None] > 0
-    )
-    colors *= signals[:, None]
-    peak: float = float(colors.max(initial=0))
-    colors *= 0.87 / peak if peak > 0 else 0
-    brightness: DoubleArray = colors @ np.array(LUMA)
     valid: BoolArray = (signals > 0) & (measured[:, 4] > 0)
     weights: DoubleArray = np.full(len(stars), 0.5)
     if valid.any():
@@ -625,15 +621,11 @@ def calibrate_sources(
     result: tuple[Star, ...] = tuple(
         replace(
             star,
-            brightness=float(calibrated_brightness),
-            color=cast(RGB, tuple(calibrated_color)),
             source_profile=tuple(measurement[4:14]) if measured_valid else (),
             source_peak=cast(RGB, tuple(measurement[14:17])) if measured_valid else (0.0, 0.0, 0.0),
             soft_weight=float(source_weight),
         )
-        for star, calibrated_brightness, calibrated_color, measurement, source_weight, measured_valid in zip(
-            stars, brightness, colors, measured, weights, valid
-        )
+        for star, measurement, source_weight, measured_valid in zip(stars, measured, weights, valid)
     )
     logger.info("Photometry: %d sources measured in %.3fs", len(stars), perf_counter() - started)
     return result

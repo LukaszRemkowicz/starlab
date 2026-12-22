@@ -333,8 +333,7 @@ Click **Export** and choose what to save:
   another editor, for example with the Screen blend mode. The Soft filter
   changes to the stars themselves are not part of this layer.
 
-The export is always a new 16-bit TIFF. Color photos are saved in sRGB with an
-embedded sRGB profile; grayscale photos are saved with the same tone curve and
+The export is always a new 16-bit TIFF. Color photos are saved in their own color profile (sRGB when the photo had none); grayscale photos are saved with the same tone curve and
 no profile. The app will not let you overwrite the photo you opened. Camera data
 such as EXIF is not copied into the export.
 
@@ -344,7 +343,7 @@ such as EXIF is not copied into the export.
 | --- | --- |
 | TIFF (`.tif`, `.tiff`), 8 or 16 bits per channel | JPEG, PNG, RAW, FITS; 12-bit or 32-bit TIFF |
 | Uncompressed or compressed (LZW, ZIP) | CMYK, palette images |
-| RGB color with an sRGB profile, no profile, or a matrix/curve profile such as Adobe RGB, Display P3 or ProPhoto (converted to sRGB on open) | RGB profiles built on lookup tables |
+| RGB color with an sRGB profile, no profile, or a matrix/curve profile such as Adobe RGB, Display P3 or ProPhoto (kept in their own colors) | RGB profiles built on lookup tables |
 | RGB or grayscale with an extra alpha channel (ignored; premultiplied colors are restored, fully transparent areas become black) | Premultiplied alpha in planar TIFFs |
 | Grayscale with no profile | Grayscale with an embedded profile (such as Gray Gamma 2.2) |
 | Single-page TIFF | Multi-page TIFF, HDR images |
@@ -357,7 +356,7 @@ done in your photo editor:
 
 - **Unsupported color profile:** convert a color image to sRGB. Removing the
   profile is not the same as converting it. Common wide-gamut profiles are
-  converted for you on open; colors outside sRGB are clipped. For grayscale, convert to sRGB grayscale or
+  kept as they are, with no clipping. For grayscale, convert to sRGB grayscale or
   save without a profile.
 - **Rotated image:** save the image with its rotation applied.
 

@@ -23,6 +23,8 @@ from ...application.ports import PreviewReader, PreviewRenderer, SkyMaskProvider
 from ...application.session import Session
 from ...application.use_cases import ImageServices, Preview, render_preview
 from ...domain.array_types import BoolArray, Bounds, DoubleArray, FloatArray
+from ...domain.effects.meteor_detection import detect_meteors
+from ...domain.effects.meteors import Meteor
 from ...domain.effects.render import composite
 from ...domain.effects.settings import KINDS, EffectKind, EffectParameters, EffectSettings
 from ...domain.imaging import ImageFrame, Pixels
@@ -43,6 +45,13 @@ class _RegionOptions(TypedDict, total=False):
     sky_mask: SkyMask
     region: Bounds
     region_sampling: int
+    meteors: tuple[Meteor, ...]
+
+
+class _ExportOptions(TypedDict, total=False):
+    """Optional export arguments, passed only when set so test doubles stay compatible."""
+
+    meteors: tuple[Meteor, ...]
 
 
 class Controller(QObject):
@@ -103,7 +112,6 @@ class Controller(QObject):
         window.tool_changed.connect(window.image_view.set_tool)
         self._connect_brush()
         window.centers.toggled.connect(self._centers)
-        window.image_view.image_clicked.connect(self.click_star)
         window.preset_load_requested.connect(self.read_preset)
         window.preset_save_requested.connect(self.write_preset)
         self.runner.completed.connect(self.completed)
@@ -154,6 +162,21 @@ class Controller(QObject):
         """Open a user-chosen file; Photoshop mode edits one fixed layer and refuses others."""
         if not self.window.bridge_mode:
             self._open(Path(path))
+
+    def reopen(self) -> None:
+        """Read the open untagged TIFF again after the assumed color space changed."""
+        frame: ImageFrame | None = self.session.frame
+        if frame is None or self.source is None or "Untagged image" not in frame.note:
+            return
+        session = self.session
+        if self.exclusive or session.edited or session.meteors_edited or session.mask_edited:
+            # Reopening would discard work in progress or race a running job.
+            self.window.status_text.setText(
+                "The color space for untagged files is saved; it applies when you open this "
+                "photo again."
+            )
+            return
+        self._open(self.source)
 
     def open_layer(self) -> None:
         """Open the Photoshop layer; the reader ignores this placeholder path."""
@@ -240,6 +263,7 @@ class Controller(QObject):
         """Submit catalog detection from the captured frame, mask and detector settings."""
         frame, source = self.session.frame, self.source
         assert frame is not None
+        keep: bool = self.session.meteors_edited  # hand-corrected trails survive a re-run
         self.activity("analyze")
         self.runner.submit(
             "analyze",
@@ -248,6 +272,7 @@ class Controller(QObject):
                 self.services.analyze(frame, source, settings, cancel, sky_mask=sky_mask),
                 sky_mask,
                 settings,
+                None if keep else detect_meteors(frame.pixels, sky_mask),
             ),
         )
 
@@ -290,7 +315,14 @@ class Controller(QObject):
         )
         self.progressive_open = True
         view.fitted, view.has_image, view.stars = True, False, ()
-        view.set_pixels(thumbnail.pixels, thumbnail.color_space, scale, width, height)
+        view.set_pixels(
+            thumbnail.pixels,
+            thumbnail.color_space,
+            scale,
+            width,
+            height,
+            profile=thumbnail.profile,
+        )
         self.window.filename.setText(path.name)
         self.window.stack.setCurrentIndex(1)
         self.window.hud.show()
@@ -321,6 +353,7 @@ class Controller(QObject):
         self._open_view_state = None
         self._open_labels = ()
         self.window.image_view.stars = ()
+        self.window.image_view.meteors = ()
         self._show_frame_info(frame)
         self.window.set_loaded(True)
         self.window.path_label.set_full_text(str(path))
@@ -338,6 +371,8 @@ class Controller(QObject):
         self.window.filename.setText(frame.name)
         self.window.filename.setToolTip(frame.name)
         color_label: str = frame.color_space
+        if frame.profile:
+            color_label = "linear, own profile"
         if "assumed" in frame.note:
             color_label += " (assumed)"
         elif "near-sRGB" in frame.note:
@@ -392,11 +427,16 @@ class Controller(QObject):
         stars: tuple[Star, ...],
         mask: SkyMask | None,
         settings: DetectionSettings,
+        meteors: tuple[Meteor, ...] | None = None,
     ) -> None:
         """Commit a current catalog together with the mask used to detect it."""
         if revision == self.session.revision:
             self.session.set_catalog(
-                stars, reset_edits=True, sky_mask=mask, detection_settings=settings
+                stars,
+                reset_edits=True,
+                sky_mask=mask,
+                detection_settings=settings,
+                meteors=meteors,
             )
             self.mask_preview = None
             self._clear_effect_history()
@@ -459,6 +499,7 @@ class Controller(QObject):
             frame.color_space,
             sampling,
             (left, top),
+            frame.profile,
         )
 
     def refresh(self) -> None:
@@ -483,11 +524,15 @@ class Controller(QObject):
         )
         self.update_star_count(stars, settings)
         self.window.image_view.stars = stars
+        meteors: tuple[Meteor, ...] = self.session.meteors
+        self.window.image_view.meteors = meteors
+        self.window.effect_panel.source_counts["meteor"].setText(f"{len(meteors)} trails")
         interactive: bool = self.dragging
         full_resolution: bool = self.full_resolution and not interactive
         region_options: _RegionOptions = {}
         if self.session.sky_mask is not None:
             region_options["sky_mask"] = self.session.sky_mask
+        self._add_meteors(region_options, meteors)
         renderer: PreviewRenderer | None = self.services.preview
         max_edge: int = 1600
         if renderer is not None:
@@ -553,6 +598,7 @@ class Controller(QObject):
                 self.session.frame.color_space,
                 self.preview.scale,
                 self.preview.origin,
+                self.session.frame.profile,
             )
         elif _args and self.detail_region is not None:
             view.clear_detail()
@@ -570,6 +616,7 @@ class Controller(QObject):
             frame.width,
             frame.height,
             preserve_detail=not self.window.image_view.fitted,
+            profile=frame.profile,
         )
 
     def _mode_pixels(self, preview: Preview) -> Pixels:
@@ -726,9 +773,17 @@ class Controller(QObject):
         self.debounce.start(0)
         return True
 
+    @staticmethod
+    def _add_meteors(options: _RegionOptions, meteors: tuple[Meteor, ...]) -> None:
+        """Pass meteors only when marked, as test doubles may not accept the keyword."""
+        if meteors:
+            options["meteors"] = meteors
+
     def _connect_brush(self) -> None:
-        """Wire the mask brush tool and its stroke signals."""
+        """Wire the canvas tools: star clicks, meteor marks and the mask brush."""
         view: ImageView = self.window.image_view
+        view.image_clicked.connect(self.click_star)
+        view.meteor_marked.connect(self.mark_meteor)
         self.window.tool_changed.connect(self._tool_changed)
         view.mask_stroke_started.connect(self.begin_stroke)
         view.mask_painted.connect(self.paint_mask)
@@ -785,10 +840,12 @@ class Controller(QObject):
     def _restore_history(self, restore: Callable[[], bool]) -> None:
         """Restore an edit and invalidate cached effects when its catalog or mask changes."""
         previous_stars, previous_mask = self.session.stars, self.session.sky_mask
+        previous_meteors: tuple[Meteor, ...] = self.session.meteors
         if not self.exclusive and restore():
             if (
                 self.session.stars is not previous_stars
                 or self.session.sky_mask is not previous_mask
+                or self.session.meteors is not previous_meteors
             ):
                 self._clear_effect_history()
             self._restore_detection_controls()
@@ -821,6 +878,26 @@ class Controller(QObject):
             elif tool == "edit":
                 self.edit_dialog(closest)
             else:
+                return
+        self.refresh()
+
+    def mark_meteor(self, x0: float, y0: float, x1: float, y1: float) -> None:
+        """Add a dragged meteor trail, or remove the marked trail nearest to a click."""
+        if self.exclusive or self.session.frame is None:
+            return
+        zoom: float = max(self.window.image_view.transform().m11(), 0.01)
+        if np.hypot(x1 - x0, y1 - y0) < 6 / zoom:
+            closest: Meteor | None = min(
+                self.session.meteors, key=lambda meteor: meteor.distance(x1, y1), default=None
+            )
+            if closest is None or closest.distance(x1, y1) > 18 / zoom:
+                return
+            self.session.remove_meteor(closest)
+        else:
+            try:
+                self.session.add_meteor((x0, y0), (x1, y1))
+            except ValueError as exc:
+                self.window.show_error(str(exc))
                 return
         self.refresh()
 
@@ -882,6 +959,9 @@ class Controller(QObject):
             self.source,
             self.session.sky_mask,
         )
+        export_options: _ExportOptions = {}
+        if self.session.meteors:
+            export_options["meteors"] = self.session.meteors
         detection: DetectionSettings = self.session.detection_settings or DetectionSettings(
             sky_only=sky_mask is not None
         )
@@ -892,7 +972,15 @@ class Controller(QObject):
             if self.store_settings is not None:
                 self.store_settings(detection, settings)  # before the pixels publish status 1
             self.services.export(
-                target_path, frame, stars, settings, effects_only, source, cancel, sky_mask=sky_mask
+                target_path,
+                frame,
+                stars,
+                settings,
+                effects_only,
+                source,
+                cancel,
+                sky_mask=sky_mask,
+                **export_options,
             )
             return target_path
 
@@ -978,6 +1066,7 @@ class Controller(QObject):
             self.overview.scale,
             frame.width,
             frame.height,
+            profile=frame.profile,
         )
 
     def shutdown(self, timeout_ms: int = 5000) -> bool:

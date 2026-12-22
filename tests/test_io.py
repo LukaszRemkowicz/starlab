@@ -126,7 +126,7 @@ def test_profile_named_srgb_with_altered_transfer_curve_is_converted_not_trusted
         extratags=[(34675, "B", len(profile), bytes(profile), False)],
     )
     frame = read_tiff(source)  # converted by its real (linear) curve, not trusted as sRGB
-    assert frame.note.startswith("Converted from")
+    assert frame.note.startswith("Kept in")
     assert frame.pixels[0, 0, 0] == pytest.approx((32768 / 65535 + 0.055) / 1.055, abs=1e-5)  # g=1
 
 
@@ -199,7 +199,7 @@ def test_srgb_matrix_variants_are_validated_or_converted(tmp_path, delta, accept
         assert frame.pixels[599, 8, 0] == pytest.approx(0.214048, abs=1e-5)
         assert frame.note.startswith("Embedded sRGB")
     else:  # chad is not part of a matrix/TRC decode, so it is converted rather than trusted
-        assert read_tiff(source).note.startswith("Converted from")
+        assert read_tiff(source).note.startswith("Kept in")
 
 
 @pytest.mark.parametrize("dtype", [np.uint8, np.uint16])

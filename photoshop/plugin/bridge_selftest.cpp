@@ -21,6 +21,14 @@ static const char *kCancel =
     "import sys; from starlab.infrastructure.photoshop_bridge import PhotoshopBridge as B; "
     "b=B(sys.argv[1]); b.cancel(); b.close()";
 
+// Checks the profile bytes C++ stored sit where Python looks for them (header word 40, after the settings).
+static const char *kProfile =
+    "import sys, struct; from multiprocessing.shared_memory import SharedMemory as S; "
+    "from starlab.infrastructure.photoshop_bridge import PhotoshopBridge as B; "
+    "b=B(sys.argv[1]); f=b.read(); "
+    "n=struct.unpack_from('<I',b._buffer,40)[0]; o=b._settings_offset()+65536; "
+    "assert n==300 and bytes(b._buffer[o:o+n])==bytes(i%251 for i in range(n)); b.write(None,f,f.pixels); b.close()";
+
 static int failures = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++failures; } } while (0)
 
@@ -74,12 +82,33 @@ static void rememberAndRepeat(const char *python) {
     selb::destroy(b);
 }
 
+// A profile travels after the settings area; Python must see exactly the bytes C++ stored.
+static void withProfile(const char *python) {
+    std::vector<uint8_t> icc(300);
+    for (size_t i = 0; i < icc.size(); ++i) icc[i] = uint8_t(i % 251);
+    selb::Block b;
+    std::string err;
+    CHECK(selb::create(b, 64, 48, 3, 16, 32768, err, icc.data(), icc.size()));
+    CHECK(std::memcmp(b.base + selb::kProfileLengthOffset, "\x2c\x01\x00\x00", 4) == 0);
+    int code = -2;
+    CHECK(selb::run(python, {"-c", kProfile, b.name}, code, err));
+    std::printf("profile: exit %d status %u\n", code, selb::status(b));
+    CHECK(code == 0 && selb::status(b) == selb::kStatusWritten);
+    selb::destroy(b);
+    // Over the cap: no profile is sent.
+    std::vector<uint8_t> big(selb::kProfileCapacity + 1);
+    CHECK(selb::create(b, 4, 4, 1, 8, 255, err, big.data(), big.size()));
+    CHECK(b.profileLength == 0 && b.size == selb::kHeaderSize + 16 + selb::kSettingsCapacity);
+    selb::destroy(b);
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) { std::printf("usage: bridge_selftest <python-exe>\n"); return 2; }
     variant(argv[1], 0, selb::kStatusWritten, true);
     variant(argv[1], 1, selb::kStatusCancelled, false);
     variant(argv[1], 2, selb::kStatusReady, false);
     rememberAndRepeat(argv[1]);
+    withProfile(argv[1]);
     // Missing executable must be reported, not crash.
     selb::Block b; std::string err; int code;
     CHECK(selb::create(b, 4, 4, 1, 8, 255, err));

@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include "bridge.h"
 
@@ -42,6 +43,19 @@ std::string storedSettings() {
             out.assign(p + sizeof n, n);
         gRec->handleProcs->unlockProc(h);
     }
+    return out;
+}
+
+// The document's ICC profile from the host, or empty (no profile, host without ICC support, or over the cap).
+std::vector<uint8_t> documentProfile() {
+    Handle h = gRec->iCCprofileData;
+    if (!gRec->canUseICCProfiles || !h || !gRec->handleProcs || gRec->iCCprofileSize <= 0) return {};
+    const size_t n = size_t(gRec->iCCprofileSize);
+    if (n > selb::kProfileCapacity || size_t(gRec->handleProcs->getSizeProc(h)) < n) return {};
+    const char *p = gRec->handleProcs->lockProc(h, false);
+    if (!p) return {};
+    std::vector<uint8_t> out(p, p + n);
+    gRec->handleProcs->unlockProc(h);
     return out;
 }
 
@@ -200,7 +214,10 @@ int16 start() {
 
     selb::Block block;
     std::string msg;
-    if (!selb::create(block, uint32(w), uint32(h), channels, depth, maxValue, msg)) return fail(msg);
+    const std::vector<uint8_t> profile = documentProfile();
+    trace("profile %u bytes", unsigned(profile.size()));
+    if (!selb::create(block, uint32(w), uint32(h), channels, depth, maxValue, msg, profile.data(), profile.size()))
+        return fail(msg);
     struct Guard {  // frees the block on every exit, including exceptions (destroy is idempotent)
         selb::Block &b;
         ~Guard() { selb::destroy(b); }

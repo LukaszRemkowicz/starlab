@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import struct
 from collections.abc import Iterable
@@ -11,22 +12,30 @@ from threading import Event
 from typing import cast
 
 import numpy as np
+from PIL import ImageCms
 
 from ..domain.effects.settings import EffectSettings
 from ..domain.imaging import ImageFrame, Pixels, check_cancel
 from ..domain.stars import DetectionSettings
 from .preset_json import decode_session_settings, encode_session_settings
-from .tiff_io import EncodedPixels, _convert_integer_image, _encoded_rows
+from .tiff_io import (
+    EncodedPixels,
+    IccConversion,
+    _check_profile,
+    _convert_integer_image,
+    _encoded_rows,
+)
 
 logger: logging.Logger = logging.getLogger("starlab")
 
 MAGIC = b"SELB"
-VERSION = 2
+VERSION = 3
 HEADER_SIZE = 64
 STATUS_OFFSET = 28
-MODE_OFFSET, SETTINGS_LENGTH_OFFSET = 32, 36
+MODE_OFFSET, SETTINGS_LENGTH_OFFSET, PROFILE_LENGTH_OFFSET = 32, 36, 40
 MODE_INTERACTIVE, MODE_REPEAT = 0, 1
 SETTINGS_CAPACITY = 65536  # JSON area right after the pixels
+PROFILE_CAPACITY = 4 * 1024 * 1024  # the document's ICC profile, right after the settings area
 STATUS_READY, STATUS_WRITTEN, STATUS_CANCELLED = 0, 1, 2
 # Exit codes of `--photoshop-bridge`: the plug-in only needs to tell applied from discarded.
 EXIT_APPLIED, EXIT_CANCELLED = 0, 2
@@ -43,6 +52,7 @@ class PhotoshopBridge:
         try:
             self.width, self.height, self.channels, self.depth, self.maximum = self._validate()
             self.mode: int = struct.unpack_from("<I", self._buffer, MODE_OFFSET)[0]
+            self.note, self.conversion = self._color()
         except ValueError:
             self.close()
             raise
@@ -89,7 +99,10 @@ class PhotoshopBridge:
         if status != STATUS_READY:
             raise ValueError("Photoshop block does not hold fresh input pixels.")
         pixel_bytes: int = width * height * channels * depth // 8
-        self._check_request(mode, length, len(buffer) - HEADER_SIZE - pixel_bytes)
+        profile_length: int = struct.unpack_from("<I", buffer, PROFILE_LENGTH_OFFSET)[0]
+        if profile_length > PROFILE_CAPACITY:
+            raise ValueError(f"Invalid Photoshop profile length {profile_length}.")
+        self._check_request(mode, length, len(buffer) - HEADER_SIZE - pixel_bytes - profile_length)
         return width, height, channels, depth, maximum
 
     @staticmethod
@@ -110,6 +123,27 @@ class PhotoshopBridge:
     def _set_status(self, value: int) -> None:
         """Publish a status word; the plug-in reads it only after this process exits."""
         struct.pack_into("<I", self._buffer, STATUS_OFFSET, value)
+
+    def _color(self) -> tuple[str, IccConversion | None]:
+        """Interpret the document profile; anything unsupported falls back to assumed sRGB."""
+        start: int = self._settings_offset() + SETTINGS_CAPACITY
+        length: int = struct.unpack_from("<I", self._buffer, PROFILE_LENGTH_OFFSET)[0]
+        default: str = "sRGB assumed from Photoshop layer"
+        if not length:
+            return default, None
+        profile: bytes = bytes(self._buffer[start : start + length])
+        try:
+            if self.channels != 3:
+                raise ValueError("grayscale")
+            return _check_profile(profile, True)
+        except ValueError, struct.error:  # malformed curve data: fall back like any bad profile
+            try:
+                name: str = ImageCms.getProfileName(
+                    ImageCms.ImageCmsProfile(io.BytesIO(profile))
+                ).strip()
+            except Exception:  # unreadable profile: no name to show
+                name = "unknown"
+            return f"Document profile '{name}' is not supported; sRGB assumed.", None
 
     def _settings_offset(self) -> int:
         """Return where the settings area starts (right after the pixels)."""
@@ -157,8 +191,10 @@ class PhotoshopBridge:
             (self.height, self.width, self.channels),
             self.maximum,
             Path(LAYER_NAME),
-            "sRGB assumed from Photoshop layer",
+            self.note,
             cancel,
+            conversion=self.conversion,
+            keep_primaries=True,
         )
 
     def read_preview(
@@ -179,8 +215,10 @@ class PhotoshopBridge:
             cast(tuple[int, int, int], thumbnail.shape),
             self.maximum,
             Path(LAYER_NAME),
-            "sRGB assumed from Photoshop layer",
+            self.note,
             cancel,
+            conversion=self.conversion,
+            keep_primaries=True,
         )
         return frame, 1 / stride, self.width, self.height
 
@@ -204,7 +242,9 @@ class PhotoshopBridge:
             raise ValueError("Result size differs from the Photoshop layer.")
         check_cancel(cancel)
         samples: EncodedPixels = self._samples()
-        for index, row in enumerate(_encoded_rows(pixels, shape, cancel, self.maximum)):
+        for index, row in enumerate(
+            _encoded_rows(pixels, shape, cancel, self.maximum, frame.profile)
+        ):
             samples[index] = row.reshape(self.width, self.channels)
         self._set_status(STATUS_WRITTEN)
 

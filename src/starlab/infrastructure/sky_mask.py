@@ -27,7 +27,7 @@ from ..domain.sky_mask import (
     SkySegmenter,
     build_sky_mask,
 )
-from .tiff_io import EncodedRows, _validated_page
+from .tiff_io import EncodedRows, _validated_page, srgb_matrix
 
 MODEL_DIRECTORY = Path(__file__).with_name("models")
 # Inference contract of the packaged sky-mask.onnx; the hash pins these values to that file.
@@ -171,6 +171,7 @@ class SkyMaskService:
         """Run mask preprocessing on encoded TIFF samples, never working RGB."""
         assert self.segmenter is not None
         with tifffile.TiffFile(source) as tiff_file:
+            # shortcut: sky mask reads untagged files as sRGB; pass the assumed profile if segmentation suffers
             page, _, conversion = _validated_page(tiff_file)
             block_mean: BlockMean = _block_mean
             if conversion is not None:
@@ -193,6 +194,8 @@ class SkyMaskService:
         def read(top: int, bottom: int) -> FloatArray:
             """Return encoded source-domain rows for mask preprocessing."""
             pixels: FloatArray = frame.pixels[top:bottom]
+            if frame.profile:  # the model sees sRGB: map own primaries to sRGB, clipped
+                pixels = np.clip(pixels @ srgb_matrix(frame.profile).T, 0, 1)
             return linear_to_srgb(pixels) if frame.color_space == "linear-srgb" else pixels
 
         return build_sky_mask(

@@ -17,14 +17,8 @@ flat in float filterWeight, measuredWidth;
 flat in vec3 sourceBackground, sourceGradientX, sourceGradientY;
 flat in vec3 sourcePeak;
 out vec4 fragColor;
-// Same path to white as render.fit_to_white: keep hue and luminance, shed saturation.
-vec3 fitToWhite(vec3 c) {
-    float peak=max(c.r,max(c.g,c.b));
-    if(peak<=1.0) return max(c,0.0);
-    float y=dot(c,vec3(0.212639004,0.715168655,0.072192311));
-    float t=peak>y ? clamp((1.0-y)/(peak-y),0.0,1.0) : 0.0;
-    return clamp(vec3(y)+t*(c-vec3(y)),0.0,1.0);
-}
+// Per-channel limit, as the CPU render: an overbright star core keeps its tint.
+vec3 limitLight(vec3 c) { return clamp(c,0.0,1.0); }
 float point(float x,float a) { return pow(max(1.0-abs(x)*a,0.0),3.0); }
 float fifteen(float x,float a) {
     if (x>1.5) return point(x,a);
@@ -104,7 +98,7 @@ void main() {
         vec3 sum=vec3(0);
         for(int y=0;y<8;y++) for(int x=0;x<8;x++) {
             vec2 offset=(vec2(x,y)+0.5)/8.0-0.5;
-            sum+=fitToWhite(light*radialFlare(length(delta+offset*sampling)));
+            sum+=limitLight(light*radialFlare(length(delta+offset*sampling)));
         }
         fragColor=vec4(sum/64.0,1.0);
         return;
@@ -115,7 +109,7 @@ void main() {
         vec3 sum=vec3(0);
         for(int y=0;y<4;y++) for(int x=0;x<4;x++) {
             vec2 offset=((vec2(x,y)+0.5)/4.0-0.5)*sampling;
-            sum+=fitToWhite(rayLight(world+offset,sampling/4.0));
+            sum+=limitLight(rayLight(world+offset,sampling/4.0));
         }
         fragColor=vec4(sum/16.0,1.0);
         return;
@@ -142,5 +136,5 @@ void main() {
     }
     // Per-source light is limited before the renderer blends overlapping quads.
     vec3 result=kind<SOFT ? rainbowTint(light*value,radius) : light*value;
-    fragColor=vec4(fitToWhite(result),1.0);
+    fragColor=vec4(limitLight(result),1.0);
 }

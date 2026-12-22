@@ -6,6 +6,7 @@ import numpy as np
 from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
+    QColorSpace,
     QDragEnterEvent,
     QDragMoveEvent,
     QDropEvent,
@@ -23,13 +24,20 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QGraphicsPixmapItem, QGraphicsScene, QGraphicsView, QWidget
 
 from ...domain.array_types import ByteArray
+from ...domain.effects.meteors import Meteor
 from ...domain.imaging import Pixels, display_pixels
 from ...domain.stars import Star
+from ...infrastructure.tiff_io import srgb_matrix
+from .color import DISPLAY_SPACE, source_space
 from .drop_paths import accept_tiff_drag, drop_tiff
 
 
-def _pixmap(data: Pixels, color_space: str) -> QPixmap:
+def _pixmap(data: Pixels, color_space: str, profile: bytes = b"") -> QPixmap:
     """Create a GUI-thread pixmap with copied image storage independent of NumPy."""
+    source: QColorSpace = source_space(profile)
+    if not source.isValid():  # Qt cannot read a profile we accept: show it through sRGB
+        data = np.clip(data @ srgb_matrix(profile).T.astype(np.float32), 0, None)
+        source = source_space(b"")
     rgb: ByteArray = display_pixels(data, color_space)
     if rgb.shape[2] == 1:
         rgb = np.repeat(rgb, 3, axis=2)
@@ -37,6 +45,10 @@ def _pixmap(data: Pixels, color_space: str) -> QPixmap:
     image: QImage = QImage(
         rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0], QImage.Format.Format_RGB888
     ).copy()
+    image.setColorSpace(source)
+    target: QColorSpace = QColorSpace(DISPLAY_SPACE)
+    if source != target:
+        image = image.convertedToColorSpace(target)
     return QPixmap.fromImage(image)
 
 
@@ -52,6 +64,7 @@ class ViewState:
     fitted: bool
     has_image: bool
     stars: tuple[Star, ...]
+    meteors: tuple[Meteor, ...]
 
 
 class ImageView(QGraphicsView):
@@ -64,6 +77,7 @@ class ImageView(QGraphicsView):
     mask_painted = Signal(float, float, float, float, float, bool)
     mask_stroke_finished = Signal()
     brush_mode_changed = Signal(bool)
+    meteor_marked = Signal(float, float, float, float)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         """Create GUI-owned graphics items and debounce detail requests during navigation."""
@@ -89,6 +103,7 @@ class ImageView(QGraphicsView):
             "Image preview. Mouse wheel zooms. Select an edit tool to change stars."
         )
         self.stars: tuple[Star, ...] = ()
+        self.meteors: tuple[Meteor, ...] = ()
         self.show_centers = False
         self.tool = "pan"
         self.fitted = True
@@ -99,6 +114,7 @@ class ImageView(QGraphicsView):
         self._stroke_restore: bool | None = None
         self._stroke_last: tuple[float, float] | None = None
         self._pointer: QPointF | None = None
+        self._meteor_start: tuple[float, float] | None = None
         self.viewport().setMouseTracking(True)
 
     def capture_state(self) -> ViewState:
@@ -112,6 +128,7 @@ class ImageView(QGraphicsView):
             self.fitted,
             self.has_image,
             self.stars,
+            self.meteors,
         )
 
     def restore_state(self, state: ViewState) -> None:
@@ -127,6 +144,7 @@ class ImageView(QGraphicsView):
         self.horizontalScrollBar().setValue(state.scroll[0])
         self.verticalScrollBar().setValue(state.scroll[1])
         self.fitted, self.has_image, self.stars = state.fitted, state.has_image, state.stars
+        self.meteors = state.meteors
         self.detail_timer.stop()
         self.viewport().update()
 
@@ -143,9 +161,10 @@ class ImageView(QGraphicsView):
         height: int,
         *,
         preserve_detail: bool = False,
+        profile: bytes = b"",
     ) -> None:
         """Update the overview without copying full-resolution source arrays."""
-        self.item.setPixmap(_pixmap(data, color_space))
+        self.item.setPixmap(_pixmap(data, color_space, profile))
         if not preserve_detail:
             self.detail_item.setPixmap(QPixmap())
         self.item.setScale(scale)
@@ -185,10 +204,15 @@ class ImageView(QGraphicsView):
         return self.mapToScene(self.viewport().rect()).boundingRect().intersected(self.sceneRect())
 
     def set_region_pixels(
-        self, data: Pixels, color_space: str, scale: int, origin: tuple[int, int]
+        self,
+        data: Pixels,
+        color_space: str,
+        scale: int,
+        origin: tuple[int, int],
+        profile: bytes = b"",
     ) -> None:
         """Place sampled ROI pixels using a full-image origin and integer sampling step."""
-        self.detail_item.setPixmap(_pixmap(data, color_space))
+        self.detail_item.setPixmap(_pixmap(data, color_space, profile))
         self.detail_item.setScale(scale)
         self.detail_item.setPos(origin[0] + (1 - scale) / 2, origin[1] + (1 - scale) / 2)
         self.viewport().update()
@@ -232,6 +256,12 @@ class ImageView(QGraphicsView):
         point: QPointF = self.mapToScene(event.position().toPoint())
         return point.x() - 0.5, point.y() - 0.5
 
+    def _clamped_point(self, event: QMouseEvent) -> tuple[float, float]:
+        """Return the image point of a mouse event, clamped into the image."""
+        x, y = self._image_point(event)
+        rect: QRectF = self.sceneRect()
+        return min(max(x, 0), rect.width() - 1), min(max(y, 0), rect.height() - 1)
+
     def _brush_restores(self) -> bool:
         """Return whether the brush currently restores sky, including the Alt inversion."""
         if self._stroke_restore is not None:
@@ -260,6 +290,8 @@ class ImageView(QGraphicsView):
                 self._stroke_last = None
                 self.mask_stroke_started.emit()
                 self._paint_segment(self._image_point(event))
+            elif self.tool == "meteor":
+                self._meteor_start = self._clamped_point(event)
             else:
                 point: QPointF = self.mapToScene(event.position().toPoint())
                 if self.sceneRect().contains(point):
@@ -271,7 +303,7 @@ class ImageView(QGraphicsView):
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         """Extend a brush stroke and track the brush cursor."""
         self._pointer = event.position()
-        if self.tool == "brush":
+        if self.tool == "brush" or self._meteor_start is not None:
             self.viewport().update()
         if self._stroke_restore is not None:
             self._paint_segment(self._image_point(event))
@@ -285,6 +317,12 @@ class ImageView(QGraphicsView):
             self._stroke_restore = None
             self._stroke_last = None
             self.mask_stroke_finished.emit()
+            event.accept()
+        elif self._meteor_start is not None and event.button() == Qt.MouseButton.LeftButton:
+            start: tuple[float, float] = self._meteor_start
+            self._meteor_start = None
+            self.viewport().update()
+            self.meteor_marked.emit(*start, *self._clamped_point(event))
             event.accept()
         else:
             super().mouseReleaseEvent(event)
@@ -338,6 +376,20 @@ class ImageView(QGraphicsView):
             painter.drawEllipse(
                 self.mapToScene(self._pointer.toPoint()), radius_scene, radius_scene
             )
+        if self.tool == "meteor" or self.show_centers:
+            line: QPen = QPen(QColor("#ffd27a"), 1.5)
+            line.setCosmetic(True)
+            painter.setPen(line)
+            for meteor in self.meteors:
+                painter.drawLine(
+                    QPointF(meteor.x0 + 0.5, meteor.y0 + 0.5),
+                    QPointF(meteor.x1 + 0.5, meteor.y1 + 0.5),
+                )
+            if self._meteor_start is not None and self._pointer is not None:
+                painter.drawLine(
+                    QPointF(self._meteor_start[0] + 0.5, self._meteor_start[1] + 0.5),
+                    self.mapToScene(self._pointer.toPoint()),
+                )
         if not self.show_centers:
             return
         pen: QPen = QPen(QColor("#87b8ff"), 1)

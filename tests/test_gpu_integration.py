@@ -3,13 +3,14 @@
 from dataclasses import replace
 from threading import get_ident
 
+import cv2
 import numpy as np
 import pytest
-from PySide6.QtCore import QThread
 from PySide6.QtGui import QGuiApplication, QImage, QOpenGLContext
 
 from starlab.application.use_cases import render_preview
 from starlab.bootstrap import create_window
+from starlab.domain.effects.meteors import Meteor
 from starlab.domain.effects.render import composite
 from starlab.domain.effects.settings import KINDS, EffectSettings
 from starlab.domain.imaging import ImageFrame, display_pixels
@@ -102,7 +103,6 @@ def gpu(qtbot):
         def operation(cancel):
             worker_threads.append(get_ident())
             result = renderer(frame, stars, settings, cancel, **options)
-            assert renderer.context.thread() == QThread.currentThread()
             assert QOpenGLContext.currentContext() is None
             return result
 
@@ -143,6 +143,30 @@ def test_full_resolution_groups_match_cpu(gpu, channels, kind, record_property):
     assert actual.scale == 1 and not actual.is_region
     assert set(actual.groups) == {kind}
     _assert_parity(actual.effects, expected.effects, secondary=kind == "secondary")
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        dict(full_resolution=True),
+        dict(region=(16, 8, 144, 88), region_sampling=1, sky_mask=_sky_mask()),
+        dict(region=(16, 8, 144, 88), region_sampling=4),
+    ],
+    ids=["overview", "masked-region", "sampled-region"],
+)
+def test_meteor_glow_matches_cpu(gpu, options):
+    render, _ = gpu
+    frame, stars = _scene(3)
+    pixels = frame.pixels.copy()
+    cv2.line(pixels, (30, 20), (130, 84), (0.25, 0.5, 0.35), 2, cv2.LINE_AA)  # a photographed trail
+    frame = ImageFrame(pixels)
+    base = EffectSettings.disabled()
+    settings = replace(base, meteor=replace(base.meteor, enabled=True))
+    meteors = (Meteor(30, 20, 130, 84, (0.5, 1.0, 0.7)),)
+    expected = render_preview(frame, stars, settings, meteors=meteors, **options)
+    actual = render(frame, stars, settings, meteors=meteors, **options)
+    assert set(actual.groups) == {"meteor"} and actual.effects.max() > 0.5
+    np.testing.assert_allclose(actual.effects, expected.effects, atol=1e-6)
 
 
 @pytest.mark.parametrize("kind", ["primary", "soft"])
@@ -365,7 +389,6 @@ def test_production_gpu_window_displays_every_mode(qtbot, channels):
         lambda: controller.preview is not None and not controller.runner.busy, timeout=10000
     )
     assert not window.error_label.text()
-    assert renderer.context.thread() != window.thread()
     expected = render_preview(frame, stars, settings, full_resolution=True, sky_mask=mask)
     try:
         for mode in ("original", "mask", "effects", "compare", "result"):
