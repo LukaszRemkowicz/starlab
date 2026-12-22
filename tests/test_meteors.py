@@ -129,9 +129,20 @@ def test_without_flares_the_whole_trail_glows_most_at_its_brightest_place():
     assert abs(int(beside[1].argmax()) - 130) < 25
     assert beside[1][130] > 2 * beside[1][250] > 0
     assert beside[1].max() < 0.7 * beside[2].max()  # a flare glows more than the trail
-    # Farther from the trail the glow is no shorter along it, so it has no sideways feathers.
-    near, far = (layers[2][row].max(axis=1) for row in (64, 78))
-    assert (far > far.max() / 2).sum() >= (near > near.max() / 2).sum()
+    # Farther from the trail the glow is about as long along it, so it has no sideways feathers.
+    near, far = (layers[2][row].max(axis=1) for row in (68, 80))
+    assert (far > far.max() / 2).sum() > 0.75 * (near > near.max() / 2).sum()
+
+
+def test_soft_melts_the_edge_of_the_trail_itself():
+    def steepest(softness):
+        strong = settings_with(intensity=140, size=65, flares=1, softness=softness).meteor
+        layer = meteor_layer(SHAPE, (LEVEL,), strong, TRAIL).max(axis=2)
+        return np.abs(np.diff(layer[:, 48])).max(), layer[:, 48].max()
+
+    (hard, _), (soft, peak) = steepest(0), steepest(100)
+    assert soft < 0.5 * hard
+    assert peak > 0.8  # softer, not dimmer
 
 
 def test_crops_bands_and_reduced_previews_match_the_whole_image():

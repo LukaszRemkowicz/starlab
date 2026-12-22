@@ -30,6 +30,9 @@ SPIKE = 1.6
 # the flare's own light, at Soft 100, and its width across the trail at Size 100, in trail
 # widths. It fades from the trail as a Gaussian with a slower exponential tail.
 GLOW_GAIN, GLOW, TAIL = 0.6, 6.0, 0.4
+# Soft 100 also blurs the brightened trail itself by this many trail widths, more where a flare
+# thickens it: brightened to white, its edge would stand out hard against the glow.
+MELT = 0.7
 # The whole trail glows this much of a flare's glow at its brightest place, and less elsewhere.
 WHOLE = 0.35
 # The glow's tail reaches zero this many widths from the trail.
@@ -294,6 +297,7 @@ def _trail_patch(
     strength: float = parameters.intensity / 100
     gains = GAIN * (BASE * min(strength, BASE_LIMIT) + BURST * strength * burst)
     lookup: FloatArray = straight * gains[:, None, None]
+    shown = _melted(lookup, parameters.softness / 100 * meteor.width) if glow_gain else lookup
     offsets = np.arange(sampling, dtype=np.float32) - centre
     points_x, points_y = np.broadcast_arrays(
         x[near[1]][:, None, None] + offsets[None, None, :],
@@ -306,12 +310,13 @@ def _trail_patch(
     column = (across - middle) / np.interp(row, rows, thickness) + middle - first_across
     light = np.zeros((bottom - top, right - left, straight.shape[2]), np.float32)
     light[near] = (
-        _lookup(lookup, row, column)
+        _lookup(shown, row, column)
         .reshape(near[0].size, sampling * sampling, straight.shape[2])
         .mean(axis=1)
     )
-    _saturate(light)
-    if glow_gain:
+    if not glow_gain:
+        light = _saturate(light)
+    else:
         # The glow screens over the trail, softly limited, so it never flattens into a plateau.
         band = np.nonzero(np.abs(centres[1]) <= outer)
         halo = np.zeros_like(light)
@@ -331,8 +336,8 @@ def _trail_patch(
     return (slice(first_row, last_row), slice(first_column, last_column)), inner, light
 
 
-def _saturate(light: FloatArray) -> None:
-    """Let light above KNEE saturate softly towards its own colour instead of burning white.
+def _saturate(light: FloatArray) -> FloatArray:
+    """Return light saturating softly above KNEE towards its own color, not burning white.
 
     Each pixel's channels shrink together, so the trail keeps its hue; fainter light, which
     gives the trail its visible width, is left as it is.
@@ -340,7 +345,17 @@ def _saturate(light: FloatArray) -> None:
     peak = light.max(axis=2, keepdims=True)
     over = np.maximum(peak - KNEE, 0) / (1 - KNEE)
     soft = np.minimum(peak, KNEE) - (1 - KNEE) * np.expm1(-over)
-    light *= np.divide(soft, peak, out=np.ones_like(peak), where=peak > 1e-6)
+    scale = np.divide(soft, peak, out=np.ones_like(peak), where=peak > 1e-6)
+    return np.asarray(light * scale, np.float32)
+
+
+def _melted(lookup: FloatArray, softness: float) -> FloatArray:
+    """Return the straightened trail as it shows, saturated, with its edge blurred.
+
+    The blur is at least half a pixel, which hides the grain the saturated edge would have.
+    """
+    blurred = cv2.GaussianBlur(_saturate(lookup), (0, 0), 0.5 + MELT * softness)
+    return np.asarray(blurred, np.float32).reshape(lookup.shape)
 
 
 def _glow(
