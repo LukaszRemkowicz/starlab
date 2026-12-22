@@ -18,7 +18,7 @@ from .settings import EffectParameters
 # places, each a bump along the trail FLARE_LENGTH of it long at Size 100. Across the trail the
 # gain follows (light / the section's peak) ** CORE, so the core whitens and fades into the
 # trail's color at its edges.
-GAIN, BASE, BURST, CORE, FLARE_LENGTH = 5.0, 0.25, 4.0, 1.0, 0.08
+GAIN, BASE, BURST, CORE, FLARE_LENGTH = 5.0, 0.25, 4.0, 1.0, 0.05
 # A flare stretches the photographed cross-section up to THICK + 1 times wider at Size 100;
 # trails shorter than SHORT trail widths thicken proportionally less.
 THICK, SHORT = 1.0, 300.0
@@ -26,8 +26,15 @@ THICK, SHORT = 1.0, 300.0
 BAND, EDGE = 2.3, 0.5
 # Light above this many times its running median along the trail is a star crossing it.
 SPIKE = 1.6
-# Optional glow (Soft): its strength at Soft 100 and its deviation at Size 100, in trail widths.
-GLOW_GAIN, GLOW = 0.4, 14.0
+# Optional glow (Soft): it lies along the trail at the flares, flattened against it: its peak,
+# relative to the flare's own light, at Soft 100, and its width across the trail at Size 100,
+# in trail widths. It fades from the trail as a Gaussian with a slower exponential tail.
+GLOW_GAIN, GLOW, TAIL = 0.6, 6.0, 0.4
+# Beyond this many widths the glow is cut off; its tail has faded to a thousandth there.
+GLOW_REACH = 7.0
+# How much the glow's width wanders along the trail, on each side independently, and the
+# length of those changes in flare lengths.
+UNEVEN, PATCH = 0.5, 1.0
 # Above this Intensity only the flares brighten; the trail itself keeps its lift, so strong
 # settings make the flares stand out instead of saturating the whole trail.
 BASE_LIMIT = 0.6
@@ -261,28 +268,27 @@ def _trail_patch(
     short: float = min(1.0, length / (SHORT * meteor.width))
     thickness = 1 + THICK * parameters.size / 100 * short * burst
     glow_gain: float = GLOW_GAIN * parameters.softness / 100
-    glow: float = max(GLOW * parameters.size / 100 * meteor.width, sampling) / sampling
-    # The glow needs the light around the crop too; nothing else reaches past the band.
-    margin: int = math.ceil(3 * glow) if glow_gain else 0
+    # The glow stays flattened against the trail: never wider than half a flare is long.
+    glow: float = min(GLOW * parameters.size / 100 * meteor.width, spread / 2)
     unit_x, unit_y = (meteor.x1 - meteor.x0) / length, (meteor.y1 - meteor.y0) / length
     reach: float = -first_across * float(thickness.max()) + abs(meteor.bend) + sampling
-    extent_x: float = abs(unit_x) * -first_along + abs(unit_y) * reach
-    extent_y: float = abs(unit_y) * -first_along + abs(unit_x) * reach
+    # The glow reaches past the brightened band; only the band is looked up.
+    outer: float = max(reach, GLOW_REACH * (1 + UNEVEN) * glow + abs(meteor.bend) + sampling)
+    outer, ahead = (outer, 2 * spread - first_along) if glow_gain else (reach, -first_along)
+    extent_x: float = abs(unit_x) * ahead + abs(unit_y) * outer
+    extent_y: float = abs(unit_y) * ahead + abs(unit_x) * outer
     middle_x, middle_y = (meteor.x0 + meteor.x1) / 2, (meteor.y0 + meteor.y1) / 2
-    left = max(math.floor((middle_x - extent_x - origin[0]) / sampling) - margin, -margin)
-    right = min(
-        math.ceil((middle_x + extent_x - origin[0]) / sampling) + 1 + margin, width + margin
-    )
-    top = max(math.floor((middle_y - extent_y - origin[1]) / sampling) - margin, -margin)
-    bottom = min(
-        math.ceil((middle_y + extent_y - origin[1]) / sampling) + 1 + margin, height + margin
-    )
+    left = max(math.floor((middle_x - extent_x - origin[0]) / sampling), 0)
+    right = min(math.ceil((middle_x + extent_x - origin[0]) / sampling) + 1, width)
+    top = max(math.floor((middle_y - extent_y - origin[1]) / sampling), 0)
+    bottom = min(math.ceil((middle_y + extent_y - origin[1]) / sampling) + 1, height)
     if min(bottom, height) <= max(top, 0) or min(right, width) <= max(left, 0):
         return None
     centre: float = (sampling - 1) / 2  # an output pixel's centre, in image pixels
     x = origin[0] + centre + sampling * np.arange(left, right, dtype=np.float32)
     y = origin[1] + centre + sampling * np.arange(top, bottom, dtype=np.float32)
-    near = np.nonzero(np.abs(_coordinates(meteor, x[None], y[:, None])[1]) <= reach)
+    centres = _coordinates(meteor, x[None], y[:, None])
+    near = np.nonzero(np.abs(centres[1]) <= reach)
     strength: float = parameters.intensity / 100
     gains = GAIN * (BASE * min(strength, BASE_LIMIT) + BURST * strength * burst)
     lookup: FloatArray = straight * gains[:, None, None]
@@ -302,21 +308,18 @@ def _trail_patch(
         .reshape(near[0].size, sampling * sampling, straight.shape[2])
         .mean(axis=1)
     )
+    _saturate(light)
     if glow_gain:
-        # Only the flares glow, and as they show, clipped at white, not their overexposed energy.
-        flare = np.zeros(light.shape[:2], np.float32)
-        flare[near] = (
-            np.interp(row, rows, burst).reshape(near[0].size, sampling * sampling).mean(axis=1)
+        # The glow screens over the trail, softly limited, so it never flattens into a plateau.
+        band = np.nonzero(np.abs(centres[1]) <= outer)
+        halo = np.zeros_like(light)
+        halo[band] = _glow(
+            meteor,
+            (lookup, centre_line, burst, first_along),
+            (centres[0][band], centres[1][band]),
+            (glow, spread, sampling),
         )
-        visible = np.minimum(light, 1) * flare[..., None]
-        light += glow_gain * cv2.GaussianBlur(visible, (0, 0), glow).reshape(light.shape)
-    # Light above KNEE saturates softly towards its own color instead of burning to white:
-    # each pixel's channels shrink together, so the trail keeps its hue; fainter light, which
-    # gives the trail its visible width, is left as it is.
-    peak = light.max(axis=2, keepdims=True)
-    over = np.maximum(peak - KNEE, 0) / (1 - KNEE)
-    soft = np.minimum(peak, KNEE) - (1 - KNEE) * np.expm1(-over)
-    light *= np.divide(soft, peak, out=np.ones_like(peak), where=peak > 1e-6)
+        light = 1 - (1 - light) * np.exp(-glow_gain * halo)
     first_row, first_column = max(top, 0), max(left, 0)
     last_row, last_column = min(bottom, height), min(right, width)
     inner = (
@@ -324,6 +327,79 @@ def _trail_patch(
         slice(first_column - left, last_column - left),
     )
     return (slice(first_row, last_row), slice(first_column, last_column)), inner, light
+
+
+def _saturate(light: FloatArray) -> None:
+    """Let light above KNEE saturate softly towards its own colour instead of burning white.
+
+    Each pixel's channels shrink together, so the trail keeps its hue; fainter light, which
+    gives the trail its visible width, is left as it is.
+    """
+    peak = light.max(axis=2, keepdims=True)
+    over = np.maximum(peak - KNEE, 0) / (1 - KNEE)
+    soft = np.minimum(peak, KNEE) - (1 - KNEE) * np.expm1(-over)
+    light *= np.divide(soft, peak, out=np.ones_like(peak), where=peak > 1e-6)
+
+
+def _glow(
+    meteor: Meteor,
+    trail: tuple[FloatArray, FloatArray, FloatArray, float],
+    centres: tuple[FloatArray, FloatArray],
+    sizes: tuple[float, float, int],
+) -> FloatArray:
+    """Return the flares' glow at output pixel centres, given along and across the trail.
+
+    It lies flattened along the trail: as long as each flare, ``glow`` image pixels wide across
+    it, and wider or narrower on each side in turn, as a real afterglow drifts. Its colour is
+    the trail's own at that place, taken from the trail's fringe, which the camera did not
+    overexpose. ``trail`` holds the gained straightened trail, its centre line, the flare
+    strength of each row, and the first row's distance from the middle; ``sizes`` the glow's
+    width and the flare's length in image pixels, and the preview's reduction. Its peak is
+    about 1.
+    """
+    lookup, centre_line, burst, first_along = trail
+    along, across = centres
+    glow, spread, sampling = sizes
+    row, rows = along - first_along, np.arange(burst.size)
+    bright = lookup.max(axis=2)
+    fringe = (bright < 0.5 * bright.max(axis=1, keepdims=True))[..., None]
+    edge = (lookup * fringe).sum(axis=1)
+    edge = np.where(edge.max(axis=1, keepdims=True) > 0, edge, lookup.sum(axis=1))
+    # Colour and brightness change along the trail no faster than a flare, so the glow ends
+    # as gently as it begins where the trail itself stops within a few pixels.
+    level = np.minimum(bright.max(axis=1), 1)[:, None]
+    smooth: FloatArray = np.asarray(
+        cv2.GaussianBlur(
+            np.hstack([edge, level]).astype(np.float32)[:, None], (0, 0), 0.1, sigmaY=spread / 2
+        ),
+        np.float32,
+    ).reshape(edge.shape[0], -1)
+    colour = smooth[:, :-1] / np.maximum(smooth[:, :-1].max(axis=1, keepdims=True), 1e-6)
+    tint = np.stack([np.interp(row, rows, channel) for channel in colour.T], axis=-1)
+    strength = np.interp(row, rows, burst * smooth[:, -1])
+    # Past the trail's ends a flare's glow fades out within half a flare length.
+    beyond = np.maximum(np.maximum(-row, row - rows[-1]), 0)
+    strength *= np.exp(-0.5 * (beyond / (spread / 2)) ** 2)
+    offset = across - np.interp(row, rows, centre_line)
+    seed = int(meteor.x0 * 7919 + meteor.y0 * 104729 + meteor.x1 * 31 + meteor.y1) & 0xFFFFFFFF
+    # Each side's width wanders through random values a flare length apart, smoothly joined.
+    step: float = PATCH * spread
+    knots = np.random.default_rng(seed).uniform(-1, 1, (2, math.ceil(rows.size / step) + 8))
+    place = np.clip((row + 3 * step) / step, 0, knots.shape[1] - 1.001)
+    index = place.astype(np.intp)
+    blend = (place - index) ** 2 * (3 - 2 * (place - index))
+    waves = knots[:, index] * (1 - blend) + knots[:, index + 1] * blend
+    width = glow * (1 + UNEVEN * np.where(offset > 0, waves[0], waves[1]))
+    # A reduced preview's pixel averages the glow across its own width.
+    seen = np.hypot(width, 0.29 * sampling)
+    distance = np.abs(offset) / seen
+    profile = (
+        width
+        / seen
+        * ((1 - TAIL) * np.exp(-0.5 * distance**2) + TAIL * np.exp(-distance / 1.2))
+        * (distance < GLOW_REACH)
+    )
+    return np.asarray((strength * profile)[..., None] * tint, np.float32)
 
 
 def _lookup(grid: FloatArray, rows: FloatArray, columns: FloatArray) -> FloatArray:

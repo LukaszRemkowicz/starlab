@@ -92,7 +92,25 @@ def test_soft_adds_a_glow_beside_the_trail_and_zero_adds_none():
     sharp = meteor_layer(SHAPE, (LEVEL,), settings_with(intensity=10, size=100).meteor, TRAIL)
     soft = settings_with(intensity=10, size=100, softness=100).meteor
     glow = meteor_layer(SHAPE, (LEVEL,), soft, TRAIL)
-    assert sharp[44, 48].max() < 1e-5 < glow[44, 48].min()  # 12 px beside the trail
+    # The glow spreads with the trail's length: here a few pixels beside the short trail.
+    assert sharp[37, 48].max() < 1e-5 < glow[37, 48].min()
+    assert glow[37, 48].max() > 0.01 * glow[32, 48].max()  # visible, not a trace
+    # Away from the trail the glow keeps the meteor's colour instead of turning white.
+    hue = glow[32, 48] / glow[32, 48].max()
+    np.testing.assert_allclose(glow[37, 48] / glow[37, 48].max(), hue, atol=0.1)
+
+
+def test_the_glow_lies_flattened_along_the_trail_not_as_a_ball():
+    flare = settings_with(intensity=10, size=100, flares=1)
+    sharp = meteor_layer(SHAPE, (LEVEL,), flare.meteor, TRAIL)
+    glow = meteor_layer(SHAPE, (LEVEL,), replace(flare.meteor, softness=100), TRAIL)
+    added = (glow - sharp).max(axis=2)
+    beside = added[35]  # three pixels off the trail
+    column = int(beside.argmax())
+    half = beside[column] / 2
+    along = int((beside > half).sum())
+    across = int((added[35:, column] > half).sum())
+    assert along > 2 * across
 
 
 def test_crops_bands_and_reduced_previews_match_the_whole_image():
