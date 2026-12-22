@@ -26,15 +26,17 @@ THICK, SHORT = 1.0, 300.0
 BAND, EDGE = 2.3, 0.5
 # Light above this many times its running median along the trail is a star crossing it.
 SPIKE = 1.6
-# Optional glow (Soft): it lies along the trail at the flares, flattened against it: its peak,
-# relative to the flare's own light, at Soft 100, and its width across the trail at Size 100,
-# in trail widths. It fades from the trail as a Gaussian with a slower exponential tail.
+# Optional glow (Soft): it lies along the trail, flattened against it: its peak, relative to
+# the flare's own light, at Soft 100, and its width across the trail at Size 100, in trail
+# widths. It fades from the trail as a Gaussian with a slower exponential tail.
 GLOW_GAIN, GLOW, TAIL = 0.6, 6.0, 0.4
-# Beyond this many widths the glow is cut off; its tail has faded to a thousandth there.
+# The whole trail glows this much of a flare's glow at its brightest place, and less elsewhere.
+WHOLE = 0.35
+# The glow's tail reaches zero this many widths from the trail.
 GLOW_REACH = 7.0
 # How much the glow's width wanders along the trail, on each side independently, and the
-# length of those changes in flare lengths.
-UNEVEN, PATCH = 0.5, 1.0
+# length of those changes in flare lengths: slow, or the glow's outline breaks into spikes.
+UNEVEN, PATCH = 0.5, 4.0
 # Above this Intensity only the flares brighten; the trail itself keeps its lift, so strong
 # settings make the flares stand out instead of saturating the whole trail.
 BASE_LIMIT = 0.6
@@ -274,7 +276,7 @@ def _trail_patch(
     reach: float = -first_across * float(thickness.max()) + abs(meteor.bend) + sampling
     # The glow reaches past the brightened band; only the band is looked up.
     outer: float = max(reach, GLOW_REACH * (1 + UNEVEN) * glow + abs(meteor.bend) + sampling)
-    outer, ahead = (outer, 2 * spread - first_along) if glow_gain else (reach, -first_along)
+    outer, ahead = (outer, 3 * spread - first_along) if glow_gain else (reach, -first_along)
     extent_x: float = abs(unit_x) * ahead + abs(unit_y) * outer
     extent_y: float = abs(unit_y) * ahead + abs(unit_x) * outer
     middle_x, middle_y = (meteor.x0 + meteor.x1) / 2, (meteor.y0 + meteor.y1) / 2
@@ -315,7 +317,7 @@ def _trail_patch(
         halo = np.zeros_like(light)
         halo[band] = _glow(
             meteor,
-            (lookup, centre_line, burst, first_along),
+            (lookup, centre_line, burst + WHOLE * section**2 * (1 - burst), first_along),
             (centres[0][band], centres[1][band]),
             (glow, spread, sampling),
         )
@@ -347,59 +349,69 @@ def _glow(
     centres: tuple[FloatArray, FloatArray],
     sizes: tuple[float, float, int],
 ) -> FloatArray:
-    """Return the flares' glow at output pixel centres, given along and across the trail.
+    """Return the trail's glow at output pixel centres, given along and across the trail.
 
-    It lies flattened along the trail: as long as each flare, ``glow`` image pixels wide across
-    it, and wider or narrower on each side in turn, as a real afterglow drifts. Its colour is
-    the trail's own at that place, taken from the trail's fringe, which the camera did not
-    overexpose. ``trail`` holds the gained straightened trail, its centre line, the flare
-    strength of each row, and the first row's distance from the middle; ``sizes`` the glow's
-    width and the flare's length in image pixels, and the preview's reduction. Its peak is
-    about 1.
+    It lies flattened along the trail, ``glow`` image pixels wide across it, and slowly wider or
+    narrower on each side, as a real afterglow drifts. Its color is the trail's own at that
+    place, taken from the trail's fringe, which the camera did not overexpose. ``trail`` holds
+    the gained straightened trail, its centre line, how strongly each row glows, and the first
+    row's distance from the middle; ``sizes`` the glow's width and the flare's length in image
+    pixels, and the preview's reduction. Its peak is about 1.
     """
-    lookup, centre_line, burst, first_along = trail
+    lookup, centre_line, glowing, first_along = trail
     along, across = centres
     glow, spread, sampling = sizes
-    row, rows = along - first_along, np.arange(burst.size)
     bright = lookup.max(axis=2)
     fringe = (bright < 0.5 * bright.max(axis=1, keepdims=True))[..., None]
     edge = (lookup * fringe).sum(axis=1)
     edge = np.where(edge.max(axis=1, keepdims=True) > 0, edge, lookup.sum(axis=1))
-    # Colour and brightness change along the trail no faster than a flare, so the glow ends
-    # as gently as it begins where the trail itself stops within a few pixels.
-    level = np.minimum(bright.max(axis=1), 1)[:, None]
-    smooth: FloatArray = np.asarray(
-        cv2.GaussianBlur(
-            np.hstack([edge, level]).astype(np.float32)[:, None], (0, 0), 0.1, sigmaY=spread / 2
-        ),
-        np.float32,
-    ).reshape(edge.shape[0], -1)
-    colour = smooth[:, :-1] / np.maximum(smooth[:, :-1].max(axis=1, keepdims=True), 1e-6)
-    tint = np.stack([np.interp(row, rows, channel) for channel in colour.T], axis=-1)
-    strength = np.interp(row, rows, burst * smooth[:, -1])
-    # Past the trail's ends a flare's glow fades out within half a flare length.
-    beyond = np.maximum(np.maximum(-row, row - rows[-1]), 0)
-    strength *= np.exp(-0.5 * (beyond / (spread / 2)) ** 2)
-    offset = across - np.interp(row, rows, centre_line)
+    level = np.minimum(bright.max(axis=1), 1)
+    # Nothing changes along the trail faster than a flare, and dark rows past its ends let the
+    # glow fade out there; the trail itself stops within a few pixels.
+    past: int = math.ceil(3 * spread)
+    rows = np.arange(-past, glowing.size + past)
+    columns = np.column_stack([edge, level, level * centre_line, level * glowing])
+    columns = np.pad(columns, ((past, past), (0, 0)))
+    smooth = _along(columns, spread / 2)
+    # The tail spreads along the trail as it does across it; cut to the flare's own length, it
+    # would stand out sideways as a feather.
+    wide = _along(columns, 1.5 * spread)
+    ending = np.clip(np.minimum(rows + past, rows[-1] - rows) / past, 0, 1)  # 0 at the patch's end
+    hue = wide[:, :-3] / np.maximum(wide[:, :-3].max(axis=1, keepdims=True), 1e-6)
+    middle = wide[:, -2] / np.maximum(wide[:, -3], 1e-6)
+    row = along - first_along
+    offset = across - np.interp(row, rows, middle)
     seed = int(meteor.x0 * 7919 + meteor.y0 * 104729 + meteor.x1 * 31 + meteor.y1) & 0xFFFFFFFF
-    # Each side's width wanders through random values a flare length apart, smoothly joined.
-    step: float = PATCH * spread
-    knots = np.random.default_rng(seed).uniform(-1, 1, (2, math.ceil(rows.size / step) + 8))
-    place = np.clip((row + 3 * step) / step, 0, knots.shape[1] - 1.001)
+    # Each side's width wanders through random values PATCH flares apart, smoothly joined.
+    place = np.clip((row + past) / (PATCH * spread), 0, None)
     index = place.astype(np.intp)
-    blend = (place - index) ** 2 * (3 - 2 * (place - index))
+    knots = np.random.default_rng(seed).uniform(
+        -1, 1, (2, math.ceil(rows.size / (PATCH * spread)) + 2)
+    )
+    index = np.minimum(index, knots.shape[1] - 2)
+    blend = np.clip(place - index, 0, 1)
+    blend = blend**2 * (3 - 2 * blend)
     waves = knots[:, index] * (1 - blend) + knots[:, index + 1] * blend
     width = glow * (1 + UNEVEN * np.where(offset > 0, waves[0], waves[1]))
     # A reduced preview's pixel averages the glow across its own width.
     seen = np.hypot(width, 0.29 * sampling)
     distance = np.abs(offset) / seen
-    profile = (
-        width
-        / seen
-        * ((1 - TAIL) * np.exp(-0.5 * distance**2) + TAIL * np.exp(-distance / 1.2))
-        * (distance < GLOW_REACH)
+    core = (1 - TAIL) * np.exp(-0.5 * distance**2) * np.interp(row, rows, ending * smooth[:, -1])
+    tail = (
+        TAIL
+        * np.maximum(np.exp(-distance / 1.2) - np.exp(-GLOW_REACH / 1.2), 0)
+        * np.interp(row, rows, ending * wide[:, -1])
     )
-    return np.asarray((strength * profile)[..., None] * tint, np.float32)
+    strength = width / seen * (core + tail)
+    tint = np.stack([np.interp(row, rows, channel) for channel in hue.T], axis=-1)
+    return np.asarray(strength[..., None] * tint, np.float32)
+
+
+def _along(columns: FloatArray, deviation: float) -> FloatArray:
+    """Smooth each column along the trail's rows."""
+    image = columns.astype(np.float32)[:, None]
+    blurred = cv2.GaussianBlur(image, (0, 0), 0.1, sigmaY=deviation)
+    return np.asarray(blurred, np.float32).reshape(columns.shape)
 
 
 def _lookup(grid: FloatArray, rows: FloatArray, columns: FloatArray) -> FloatArray:

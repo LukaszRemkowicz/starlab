@@ -113,6 +113,27 @@ def test_the_glow_lies_flattened_along_the_trail_not_as_a_ball():
     assert along > 2 * across
 
 
+def test_without_flares_the_whole_trail_glows_most_at_its_brightest_place():
+    rows, columns = np.mgrid[0:120, 0:400].astype(np.float32)
+    along = np.exp(-0.5 * ((columns - 130) / 60) ** 2)  # brightest a third of the way
+    line = 0.05 + 0.5 * along * np.exp(-0.5 * ((rows - 60) / 1.2) ** 2)
+    image = np.repeat(line[..., None], 3, axis=2)
+    meteor = Meteor(20, 60, 380, 60, width=1.2)
+    plain = settings_with(size=100, flares=0).meteor
+    layers = [
+        meteor_layer(image.shape, (meteor,), replace(plain, softness=soft, flares=flares), image)
+        for soft, flares in ((0, 0), (100, 0), (100, 1))
+    ]
+    beside = [layer[68].max(axis=1) for layer in layers]  # eight pixels off the trail
+    assert beside[0].max() < 1e-5
+    assert abs(int(beside[1].argmax()) - 130) < 25
+    assert beside[1][130] > 2 * beside[1][250] > 0
+    assert beside[1].max() < 0.7 * beside[2].max()  # a flare glows more than the trail
+    # Farther from the trail the glow is no shorter along it, so it has no sideways feathers.
+    near, far = (layers[2][row].max(axis=1) for row in (64, 78))
+    assert (far > far.max() / 2).sum() >= (near > near.max() / 2).sum()
+
+
 def test_crops_bands_and_reduced_previews_match_the_whole_image():
     parameters = settings_with(intensity=10, softness=60).meteor
     full = meteor_layer(SHAPE, (LEVEL,), parameters, TRAIL)
