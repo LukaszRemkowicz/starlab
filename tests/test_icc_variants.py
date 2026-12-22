@@ -122,7 +122,7 @@ def test_srgb_description_does_not_hide_changed_colorimetry(tmp_path, change):
         with pytest.raises(ValueError, match="not supported"):
             read_tiff(path)
     else:  # a changed matrix/TRC profile is converted by its own colorimetry, never trusted as sRGB
-        assert read_tiff(path).note.startswith("Converted from")
+        assert read_tiff(path).note.startswith("Kept in")
 
 
 def test_nonzero_black_point_tag_is_ignored(tmp_path):

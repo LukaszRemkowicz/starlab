@@ -3,6 +3,8 @@
 from dataclasses import dataclass, replace
 from typing import TypedDict, Unpack
 
+from ..domain.array_types import Position
+from ..domain.effects.meteors import Meteor, measured_meteor
 from ..domain.effects.settings import EffectSettings
 from ..domain.imaging import ImageFrame, Pixels
 from ..domain.sky_mask import SkyMask
@@ -33,6 +35,7 @@ class EditState:
     edited: bool
     sky_mask: SkyMask | None = None
     detection_settings: DetectionSettings | None = None
+    meteors: tuple[Meteor, ...] = ()
 
 
 class Session:
@@ -44,10 +47,13 @@ class Session:
         self.settings = EffectSettings()
         self.stars: tuple[Star, ...] = ()
         self.edited = False
+        self.meteors_edited = False
+        self.mask_edited = False
         self.revision = 0
         self.preview: Pixels | None = None
         self.sky_mask: SkyMask | None = None
         self.detection_settings: DetectionSettings | None = None
+        self.meteors: tuple[Meteor, ...] = ()
         self._undo: list[EditState] = []
         self._redo: list[EditState] = []
         self._gesture_start: EditState | None = None
@@ -55,7 +61,12 @@ class Session:
     def _state(self) -> EditState:
         """Snapshot editable records while sharing immutable image-sized data."""
         return EditState(
-            self.settings, self.stars, self.edited, self.sky_mask, self.detection_settings
+            self.settings,
+            self.stars,
+            self.edited,
+            self.sky_mask,
+            self.detection_settings,
+            self.meteors,
         )
 
     def _changed(self) -> None:
@@ -76,7 +87,10 @@ class Session:
         self.stars = ()
         self.sky_mask = None
         self.detection_settings = None
+        self.meteors = ()
         self.edited = False
+        self.meteors_edited = False
+        self.mask_edited = False
         self._gesture_start = None
         self._undo.clear()
         self._redo.clear()
@@ -101,6 +115,7 @@ class Session:
             self._remember(self._gesture_start)
         elif remember:
             self._remember()
+        self.mask_edited = self.mask_edited or remember or self._gesture_start is not None
         self.sky_mask = mask
         self._changed()
 
@@ -115,6 +130,7 @@ class Session:
         sky_mask: SkyMask | None = None,
         detection_settings: DetectionSettings | None = None,
         remember: bool = True,
+        meteors: tuple[Meteor, ...] | None = None,
     ) -> None:
         """Commit detections and their mask, guarding replacement of manual edits."""
         if self.edited and not reset_edits:
@@ -122,6 +138,8 @@ class Session:
         if remember:
             self._remember()
         self.stars = stars
+        if meteors is not None:
+            self.meteors = meteors
         self.sky_mask = sky_mask
         self.detection_settings = detection_settings
         self.edited = False
@@ -136,6 +154,25 @@ class Session:
             Star(max((star.id for star in self.stars), default=0) + 1, x, y, 1, (1, 1, 1)),
         )
         self.edited = True
+        self._changed()
+
+    def add_meteor(self, start: Position, end: Position) -> None:
+        """Mark a meteor trail inside the open image and record history."""
+        if self.frame is None or not all(
+            0 <= x < self.frame.width and 0 <= y < self.frame.height for x, y in (start, end)
+        ):
+            raise ValueError("Mark the meteor inside the image.")
+        meteor: Meteor = measured_meteor(self.frame.pixels, start, end)
+        self._remember()
+        self.meteors += (meteor,)
+        self.meteors_edited = True
+        self._changed()
+
+    def remove_meteor(self, meteor: Meteor) -> None:
+        """Forget one marked meteor and record history."""
+        self._remember()
+        self.meteors = tuple(item for item in self.meteors if item is not meteor)
+        self.meteors_edited = True
         self._changed()
 
     def edit_star(self, star_id: int, **changes: Unpack[StarChanges]) -> None:
@@ -165,6 +202,7 @@ class Session:
         self.settings, self.stars, self.edited = state.settings, state.stars, state.edited
         self.sky_mask = state.sky_mask
         self.detection_settings = state.detection_settings
+        self.meteors = state.meteors
         self._changed()
         return True
 

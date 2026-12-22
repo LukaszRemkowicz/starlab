@@ -3,7 +3,7 @@
 from dataclasses import asdict, fields
 from typing import TypedDict, cast
 
-from .effects.settings import KINDS, EffectKind, EffectParameters, EffectSettings
+from .effects.settings import GROUPS, EffectKind, EffectParameters, EffectSettings
 
 
 class ParameterData(TypedDict):
@@ -31,6 +31,8 @@ class ParameterData(TypedDict):
     inner_falloff: float
     outer_width: float
     outer_falloff: float
+    flares: float
+    softness: float
 
 
 class PresetData(TypedDict):
@@ -56,10 +58,19 @@ def parse_preset(data: object) -> EffectSettings:
         if type(data["schema_version"]) is not int or data["schema_version"] != 1:
             raise ValueError("Unsupported preset version.")
         groups: object = data["settings"]
-        if not isinstance(groups, dict) or set(groups) != set(KINDS):
-            raise ValueError("Preset must contain all four groups.")
+        if isinstance(groups, dict):
+            groups = {"meteor": asdict(EffectSettings().meteor), **groups}
+        if not isinstance(groups, dict) or set(groups) != set(GROUPS):
+            raise ValueError("Preset must contain all effect groups.")
         groups = {
-            kind: {"soft_filter": 0, "diffusion": 0, "wide_halo_share": 30, **parameters}
+            kind: {
+                "soft_filter": 0,
+                "diffusion": 0,
+                "wide_halo_share": 30,
+                "flares": 2,
+                "softness": 0,
+                **parameters,
+            }
             if isinstance(parameters, dict)
             else parameters
             for kind, parameters in groups.items()

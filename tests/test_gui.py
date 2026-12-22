@@ -126,7 +126,7 @@ def test_empty_window_disables_export_and_has_accessible_controls(qtbot):
     assert not window.export_button.isEnabled()
     assert not window.analyze_button.isEnabled()
     assert window.open_button.isEnabled()
-    assert window.effect_panel.tabs.count() == 4
+    assert window.effect_panel.tabs.count() == 5
     qtbot.keyClick(window, Qt.Key.Key_Escape)
     assert window.controller.shutdown()
 

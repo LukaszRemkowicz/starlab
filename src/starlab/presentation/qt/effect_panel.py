@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ...domain.effects.settings import KINDS, PARAMETERS, RANGES, EffectParameters, EffectSettings
+from ...domain.effects.settings import GROUPS, PARAMETERS, RANGES, EffectParameters, EffectSettings
 
 LABELS = {
     "quantity": "Quantity",
@@ -41,14 +41,28 @@ LABELS = {
     "inner_falloff": "Inner edge falloff",
     "outer_width": "Outer edge width",
     "outer_falloff": "Outer edge falloff",
+    "flares": "Flares",
+    "softness": "Soft",
 }
 TITLES = {
     "primary": "Primary",
     "secondary": "Secondary",
     "soft": "Soft flare",
     "ring": "Ring flare",
+    "meteor": "Meteors",
 }
-BASIC = {"quantity", "intensity", "length", "angle", "points", "size", "soft_filter", "diffusion"}
+BASIC = {
+    "quantity",
+    "intensity",
+    "length",
+    "angle",
+    "points",
+    "size",
+    "soft_filter",
+    "diffusion",
+    "flares",
+    "softness",
+}
 
 
 class ParameterControl(QWidget):
@@ -65,6 +79,8 @@ class ParameterControl(QWidget):
         tips: dict[str, str] = {
             "quantity": "Brightness threshold for this effect. Higher values include fainter detected sources across the image.",
             "saturation": "0 preserves the source color. Positive values add saturation to this effect.",
+            "flares": "How many flares each trail gets, at its brightest places; 0 none. Intensity sets their strength, Size their size, Soft how blurred they are.",
+            "softness": "Blurs the flares into a glow; 0 keeps them sharp. Size sets how far the glow spreads.",
             "rainbow": "0 adds no rainbow modulation. Increase to color the rays.",
             "soft_filter": "Shrink small measured stars and enlarge large ones. Quantity selects the stars and Size sets the halo width.",
             "diffusion": "Scatter a fraction of the original light into soft, colored wings. Size controls their width. Set Intensity and Soft filter to 0 to see diffusion on its own.",
@@ -165,7 +181,7 @@ class EffectPanel(QWidget):
         self.spike_selector.tabBar().setDrawBase(False)
         spike_box.addWidget(self.spike_selector)
         self.tabs.addTab(spikes, "Spikes")
-        for kind in KINDS:
+        for kind in GROUPS:
             scroll: QScrollArea = self._effect_group(kind)
             if kind in ("primary", "secondary"):
                 self.spike_selector.addTab(scroll, TITLES[kind])
@@ -191,15 +207,25 @@ class EffectPanel(QWidget):
         header: QHBoxLayout = QHBoxLayout()
         header.addWidget(toggle)
         header.addStretch()
-        count: QLabel = QLabel("0 sources")
+        count: QLabel = QLabel("0 trails" if kind == "meteor" else "0 sources")
         count.setObjectName("muted")
         count.setToolTip(
-            "Sources receiving this effect / total detected sources. Quantity changes the brightness cutoff."
+            "Meteor trails found automatically or marked with the Meteor tool."
+            if kind == "meteor"
+            else "Sources receiving this effect / total detected sources. Quantity changes the brightness cutoff."
             + (" Optical diffusion works directly on image pixels." if kind == "soft" else "")
         )
         header.addWidget(count)
         self.source_counts[kind] = count
         box.addLayout(header)
+        if kind == "meteor":
+            hint: QLabel = QLabel(
+                "Meteor trails are found automatically when the photo is analyzed. "
+                "With the Meteor tool, drag along a trail to add one; click a trail to remove it."
+            )
+            hint.setObjectName("muted")
+            hint.setWordWrap(True)
+            box.addWidget(hint)
         self.enabled[kind] = toggle
         self.controls[kind] = {}
         for key in PARAMETERS[kind]:
@@ -234,7 +260,7 @@ class EffectPanel(QWidget):
     def set_settings(self, settings: EffectSettings) -> None:
         """Reflect a settings snapshot without creating another user edit."""
         self.settings = settings
-        for kind in KINDS:
+        for kind in GROUPS:
             group: EffectParameters = getattr(settings, kind)
             with QSignalBlocker(self.enabled[kind]):
                 self.enabled[kind].setChecked(group.enabled)
@@ -243,6 +269,6 @@ class EffectPanel(QWidget):
 
     def _mode(self, basic: bool) -> None:
         """Hide advanced-only controls while preserving their stored parameter values."""
-        for kind in KINDS:
+        for kind in GROUPS:
             for key, control in self.controls[kind].items():
                 control.setVisible(not basic or key in BASIC)
