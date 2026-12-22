@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import tifffile
 from PIL import Image, ImageCms
+from test_icc_conversion import PROPHOTO, _fixed, gamma_curve, make_profile
 
 from starlab.domain.imaging import display_pixels
 from starlab.infrastructure.tiff_io import (
@@ -18,7 +19,6 @@ from starlab.infrastructure.tiff_io import (
     write_tiff,
 )
 from starlab.presentation.qt import color, image_view
-from tests.test_icc_conversion import PROPHOTO, _fixed, gamma_curve, make_profile
 
 CODES = np.array(
     [[[65535, 0, 0], [0, 65535, 0]], [[0, 0, 65535], [30000, 40000, 50000]]], np.uint16
