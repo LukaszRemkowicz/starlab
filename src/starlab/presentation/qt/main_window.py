@@ -49,6 +49,7 @@ from PySide6.QtWidgets import (
 
 from ...domain.effects.settings import EffectSettings
 from .branding import APPLICATION_NAME, application_icon, application_version
+from .color import UNTAGGED_CHOICES
 from .drop_paths import accept_tiff_drag, drop_tiff
 from .effect_panel import EffectPanel
 from .image_view import ImageView
@@ -222,8 +223,26 @@ class MainWindow(QMainWindow):
         self.image_info.setMaximumWidth(600)
         self.image_info.setWordWrap(False)
         self.image_info.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        # Space assumed for RGB files without a profile; a change reopens the image.
+        self.untagged_label = QLabel("Untagged:")
+        self.untagged_label.setObjectName("imageInfo")
+        self.untagged_choice = QComboBox()
+        self.untagged_choice.setToolTip("Color space assumed for images saved without a profile")
+        for key, (label, _) in UNTAGGED_CHOICES.items():
+            self.untagged_choice.addItem(label, key)
+        saved = str(self.preferences.value("color/untagged", "srgb", type=str))
+        self.untagged_choice.setCurrentIndex(max(0, self.untagged_choice.findData(saved)))
+        self._untagged: str = str(self.untagged_choice.currentData())  # read by worker threads
+        self.untagged_choice.currentIndexChanged.connect(self._untagged_changed)
+        info_row: QWidget = QWidget()
+        info_row.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        info_box: QHBoxLayout = QHBoxLayout(info_row)
+        info_box.setContentsMargins(0, 0, 0, 0)
+        info_box.addWidget(self.image_info)
+        info_box.addWidget(self.untagged_label)
+        info_box.addWidget(self.untagged_choice)
         canvas_layout.addWidget(
-            self.image_info, 0, 0, Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignLeft
+            info_row, 0, 0, Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignLeft
         )
         # Opened file path, on the same strip as the size, at the right edge.
         self.path_label = _ElidedLabel()
@@ -371,6 +390,12 @@ class MainWindow(QMainWindow):
             ("edit", "select", "Edit star"),
             ("add", "add", "Add star"),
             ("hide", "hide", "Hide / show star"),
+            (
+                "meteor",
+                "meteor",
+                "Meteor glow — drag along a meteor trail to light it up; "
+                "click a marked trail to remove it",
+            ),
             (
                 "brush",
                 "brush",
@@ -691,9 +716,23 @@ class MainWindow(QMainWindow):
         ):
             widget.setEnabled(not exclusive and (self._loaded or widget is not self.apply_button))
 
+    def untagged_key(self) -> str:
+        """Return the key of the color space assumed for untagged files (any thread)."""
+        return self._untagged
+
+    def _untagged_changed(self) -> None:
+        """Save the choice and reopen the current local file so it takes effect."""
+        self._untagged = str(self.untagged_choice.currentData())
+        self.preferences.setValue("color/untagged", self._untagged)
+        self.preferences.sync()
+        if self.controller:
+            self.controller.reopen()
+
     def enter_bridge_mode(self) -> None:
         """Turn the window into a Photoshop layer editor: Apply and Cancel, no file opening."""
         self.bridge_mode = True
+        self.untagged_label.hide()
+        self.untagged_choice.hide()
         self.setWindowTitle(f"{APPLICATION_NAME} — editing a Photoshop layer")
         self.export_button.setText("Apply")
         self.export_button.setToolTip("Write the result back into the Photoshop layer")
@@ -784,6 +823,8 @@ class MainWindow(QMainWindow):
             self.path_label.set_full_text("")
         self.hud.setVisible(loaded)
         self.image_info.setVisible(loaded)
+        self.untagged_label.setVisible(loaded and not self.bridge_mode)
+        self.untagged_choice.setVisible(loaded and not self.bridge_mode)
         self.set_exclusive(False)
 
     def show_error(self, text: str) -> None:

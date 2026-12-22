@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
@@ -11,6 +12,7 @@ from typing import cast
 
 import numpy as np
 from numpy.typing import NDArray
+from PySide6.QtCore import QCoreApplication, Qt
 from PySide6.QtGui import QOffscreenSurface, QOpenGLContext, QSurfaceFormat, QVector2D
 from PySide6.QtOpenGL import (
     QOpenGLBuffer,
@@ -20,7 +22,6 @@ from PySide6.QtOpenGL import (
     QOpenGLShader,
     QOpenGLShaderProgram,
     QOpenGLTexture,
-    QOpenGLVertexArrayObject,
 )
 from shiboken6 import VoidPtr
 
@@ -28,6 +29,7 @@ from ..application.use_cases import Preview
 from ..domain.array_types import BoolArray, FloatArray
 from ..domain.effects.constants import SECONDARY_RAY_COUNT
 from ..domain.effects.diffusion import mix_diffusion, preview_wings
+from ..domain.effects.meteors import Meteor
 from ..domain.effects.profiles import (
     directions,
     gain,
@@ -37,6 +39,7 @@ from ..domain.effects.profiles import (
     sine,
     source_colors,
 )
+from ..domain.effects.render import meteor_layer
 from ..domain.effects.settings import KINDS, EffectKind, EffectParameters, EffectSettings
 from ..domain.effects.soft_filter import halo_shape
 from ..domain.imaging import ImageFrame, Pixels, check_cancel, preview_region_bounds
@@ -76,7 +79,7 @@ class GpuPreviewRenderer:
     """Create the surface on the GUI thread; render/close on one persistent worker."""
 
     def __init__(self) -> None:
-        """Prepare GUI-owned surface; worker-owned GL objects are created lazily."""
+        """Prepare GUI-owned surface; build the GL program for the worker to use."""
         surface_format: QSurfaceFormat = QSurfaceFormat()
         surface_format.setVersion(3, 3)
         surface_format.setProfile(QSurfaceFormat.OpenGLContextProfile.CoreProfile)
@@ -85,7 +88,7 @@ class GpuPreviewRenderer:
         self.surface.create()
         self.context: QOpenGLContext | None = None
         self.program: QOpenGLShaderProgram | None = None
-        self.vao: QOpenGLVertexArrayObject | None = None
+        self.vao = 0
         self.gl: QOpenGLFunctions_3_3_Core | None = None
         self.catalog: tuple[Star, ...] | None = None
         self.catalog_mask: SkyMask | None = None
@@ -102,9 +105,14 @@ class GpuPreviewRenderer:
         self.uniform_locations: dict[str, int] = {}
         self.uniform_values: dict[str, UniformComparable] = {}
         self.source_texture: QOpenGLTexture | None = None
+        # Bound to the shader's image sampler in passes that do not read it: macOS rejects a
+        # draw whose active sampler has no complete texture and substitutes zeros, with a warning.
+        self.placeholder_texture: QOpenGLTexture | None = None
         self.texture_key: CropKey | None = None
         self.reduction_cache: tuple[SourceFilterKey, Pixels, Pixels] | None = None
         self.diffusion_cache: tuple[DiffusionKey, Pixels, Pixels] | None = None
+        with suppress(RuntimeError):  # reported by the first render, which tries again
+            self._prepare()
 
     @property
     def _gpu(self) -> QOpenGLFunctions_3_3_Core:
@@ -119,13 +127,6 @@ class GpuPreviewRenderer:
         if self.program is None:
             raise RuntimeError("Preview shader program is not initialized.")
         return self.program
-
-    @property
-    def _vertex_array(self) -> QOpenGLVertexArrayObject:
-        """Return the initialized per-context vertex-array binding."""
-        if self.vao is None:
-            raise RuntimeError("Preview vertex array is not initialized.")
-        return self.vao
 
     def _attributes(self, buffer: QOpenGLBuffer, rays: int) -> None:
         """Bind the 21-float source layout and per-ray instance divisors."""
@@ -145,24 +146,36 @@ class GpuPreviewRenderer:
             self._shader.setAttributeBuffer(location, 0x1406, offset, size, 84)
             self._gpu.glVertexAttribDivisor(location, rays)
 
-    def _initialize(self) -> None:
-        """Activate the worker-owned context and build its shader program once."""
-        if self.context is not None:
-            if not self.context.makeCurrent(self.surface):
-                raise RuntimeError("Cannot activate the preview OpenGL context.")
-            return
-        self.context = QOpenGLContext()
-        self.context.setFormat(self.surface.format())
-        if not self.context.create() or not self.context.makeCurrent(self.surface):
-            self.context = None
+    def _prepare(self) -> None:
+        """Create the context and its program, then release them for the worker to use.
+
+        This belongs on the GUI thread. Creating a context or compiling shaders makes Qt
+        connections while PySide holds the GIL; on a worker that deadlocks against a GUI thread
+        that holds Qt's connection lock and waits for the GIL to drop a Python slot. Moving the
+        context to the worker takes the same lock, so its thread check is switched off instead.
+        """
+        QCoreApplication.setAttribute(
+            Qt.ApplicationAttribute.AA_DontCheckOpenGLContextThreadAffinity
+        )
+        context: QOpenGLContext = QOpenGLContext()
+        context.setFormat(self.surface.format())
+        if not context.create() or not context.makeCurrent(self.surface):
             raise RuntimeError("OpenGL 3.3 is required for the live preview.")
         try:
-            self._build_program()
-        except Exception:
-            self.close()
-            raise
+            self._build_program(context)
+        finally:
+            context.doneCurrent()
+        self.context = context
 
-    def _build_program(self) -> None:
+    def _initialize(self) -> None:
+        """Activate the prepared context on the worker that renders."""
+        if self.context is None:
+            self._prepare()
+        assert self.context is not None
+        if not self.context.makeCurrent(self.surface):
+            raise RuntimeError("Cannot activate the preview OpenGL context.")
+
+    def _build_program(self, context: QOpenGLContext) -> None:
         """Compile packaged GLSL and create the context's vertex-array binding."""
         self.gl = QOpenGLFunctions_3_3_Core()
         if not self._gpu.initializeOpenGLFunctions():
@@ -180,11 +193,19 @@ class GpuPreviewRenderer:
                 raise RuntimeError(self._shader.log())
         if not self._shader.link():
             raise RuntimeError(self._shader.log())
+        # The linked program outlives its shaders. Dropping them here leaves no Qt connection
+        # for the worker to undo; link() then only confirms the linked state.
+        self._shader.removeAllShaders()
+        if not self._shader.link():
+            raise RuntimeError(self._shader.log())
         self.uniform_locations.clear()
         self.uniform_values.clear()
-        self.vao = QOpenGLVertexArrayObject()
-        self._vertex_array.create()
-        self._vertex_array.bind()
+        # QOpenGLVertexArrayObject would keep a Qt connection for the worker to undo.
+        names: NDArray[np.uint32] = np.zeros(1, np.uint32)
+        context.extraFunctions().glGenVertexArrays(1, cast(Sequence[int], names))
+        self.vao = int(names[0])
+        if not self.vao:
+            raise RuntimeError("Cannot create the preview vertex array.")
 
     def _set_crop(self, frame: ImageFrame, region: Bounds, sampling: int) -> None:
         """Copy only a changed sampled region, retaining source identity in its key."""
@@ -202,6 +223,7 @@ class GpuPreviewRenderer:
             frame.name,
             frame.color_space,
             frame.note,
+            frame.profile,
         )
         self.crop_key = key
 
@@ -236,7 +258,7 @@ class GpuPreviewRenderer:
     def _bind_target(self) -> None:
         """Allocate a size-matched float framebuffer and reset Screen blending."""
         height, width, _ = self.crop.pixels.shape
-        self._vertex_array.bind()
+        self._gpu.glBindVertexArray(self.vao)
         if self.target is None or (self.target.width(), self.target.height()) != (width, height):
             self.target = None
             framebuffer_format: QOpenGLFramebufferObjectFormat = QOpenGLFramebufferObjectFormat()
@@ -254,6 +276,20 @@ class GpuPreviewRenderer:
         self._gpu.glBlendFunc(1, 0x0301)  # ONE, ONE_MINUS_SRC_COLOR
         self._gpu.glClearColor(0, 0, 0, 0)
         self._shader.bind()
+        if self.placeholder_texture is None:
+            placeholder: QOpenGLTexture = QOpenGLTexture(QOpenGLTexture.Target.Target2D)
+            placeholder.setSize(1, 1)
+            placeholder.setMipLevels(1)
+            placeholder.setMinMagFilters(
+                QOpenGLTexture.Filter.Nearest, QOpenGLTexture.Filter.Nearest
+            )
+            placeholder.setFormat(QOpenGLTexture.TextureFormat.RGB32F)
+            placeholder.allocateStorage(
+                QOpenGLTexture.PixelFormat.RGB, QOpenGLTexture.PixelType.Float32
+            )
+            self.placeholder_texture = placeholder
+        self.placeholder_texture.bind(0)
+        self._uniform("originalImage", 0)
 
     def _uniform(self, name: str, value: QVector2D | float | int) -> None:
         """Upload a changed uniform, caching its location and normalized value."""
@@ -548,6 +584,7 @@ class GpuPreviewRenderer:
         region_sampling: int = 1,
         max_edge: int = 1600,
         sky_mask: SkyMask | None = None,
+        meteors: tuple[Meteor, ...] = (),
     ) -> Preview:
         """Render one view and release active GL bindings on success or failure."""
         check_cancel(cancel)
@@ -573,6 +610,18 @@ class GpuPreviewRenderer:
                     )
                     if group is not None:
                         groups[kind] = group
+            glow: Pixels | None = meteor_layer(
+                self.crop.pixels.shape,
+                meteors,
+                settings.meteor,
+                frame.pixels,
+                (region[0], region[1]),
+                sampling,
+            )
+            if glow is not None:
+                if sky_mask is not None:
+                    glow *= sky_mask.region(region, sampling)[..., None]
+                groups["meteor"] = glow
             effects: FloatArray = np.zeros_like(self.crop.pixels)
             for group in groups.values():
                 effects += (1 - effects) * group
@@ -604,22 +653,22 @@ class GpuPreviewRenderer:
         # Without a current context GL objects die with the context; CPU-side state must still go.
         current: bool = self.context.makeCurrent(self.surface)
         if current:
-            if self.source_texture is not None:
-                self.source_texture.destroy()
+            for texture in (self.source_texture, self.placeholder_texture):
+                if texture is not None:
+                    texture.destroy()
             for buffer in self.buffers.values():
                 buffer.destroy()
-            if self.vao is not None:
-                self._vertex_array.destroy()
-            if self.program is not None:
-                self._shader.removeAllShaders()
-        self.target = self.source_texture = None
+            if self.vao:
+                self._gpu.glDeleteVertexArrays(1, [self.vao])
+        self.target = self.source_texture = self.placeholder_texture = None
         self.buffers.clear()
         self.buffer_keys.clear()
         self.group_cache.clear()
         self.reduction_cache = None
         self.diffusion_cache = None
         self.catalog = self.catalog_mask = self.texture_key = None
-        self.program = self.vao = self.gl = None
+        self.program = self.gl = None
+        self.vao = 0
         if current:
             self.context.doneCurrent()
         self.context = None

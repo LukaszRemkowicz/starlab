@@ -6,6 +6,7 @@ from threading import Event
 from typing import NamedTuple
 
 from ...application.use_cases import Preview
+from ...domain.effects.meteors import Meteor
 from ...domain.imaging import ImageFrame
 from ...domain.sky_mask import SkyMask
 from ...domain.stars import DetectionSettings, Star
@@ -46,6 +47,7 @@ class AnalysisResult(NamedTuple):
     stars: tuple[Star, ...]
     mask: SkyMask | None
     settings: DetectionSettings
+    meteors: tuple[Meteor, ...] | None = None
 
 
 class PreviewResult(NamedTuple):

@@ -14,6 +14,7 @@ from starlab.infrastructure.tiff_io import (
     _evaluate_curve,
     read_tiff,
     read_tiff_preview,
+    srgb_matrix,
 )
 
 PROPHOTO = [(0.7977, 0.2880, 0.0), (0.1352, 0.7119, 0.0001), (0.0313, 0.0001, 0.8249)]
@@ -88,6 +89,11 @@ def numpy_oracle(codes, maximum, colorants, gamma):
     return linear @ matrix.T
 
 
+def in_srgb(frame):
+    """Working pixels (own primaries) mapped to clipped linear sRGB."""
+    return np.clip(frame.pixels @ srgb_matrix(frame.profile).T, 0, 1)
+
+
 def _tag(profile, wanted):
     for index in range(struct.unpack_from(">I", profile, 128)[0]):
         signature, offset, _ = struct.unpack_from(">4sII", profile, 132 + index * 12)
@@ -131,7 +137,7 @@ def test_conversion_matches_littlecms_for_in_gamut_colors(tmp_path, colorants, g
     image = grid.reshape(-1, 2, 3)
     path = tmp_path / "grid.tif"
     write(path, image, profile)
-    ours = np.rint(linear_to_srgb(read_tiff(path).pixels) * 255).reshape(-1, 3)
+    ours = np.rint(linear_to_srgb(in_srgb(read_tiff(path))) * 255).reshape(-1, 3)
     source = ImageCms.ImageCmsProfile(__import__("io").BytesIO(profile))
     from PIL import Image
 
@@ -157,15 +163,14 @@ def test_read_path_matches_numpy_oracle_streamed_and_thumbnail(tmp_path):
     write(path, data, profile, compression="zlib", rowsperstrip=7)
     frame = read_tiff(path)
     expected = np.clip(numpy_oracle(data.astype(float), 65535, PROPHOTO, 1.8), 0, 1)
-    np.testing.assert_allclose(frame.pixels, expected, atol=1e-6)
-    assert frame.note == (
-        "Converted from 'ProPhoto test' to sRGB (relative colorimetric); "
-        "colors outside sRGB were clipped."
-    )
+    np.testing.assert_allclose(in_srgb(frame), expected, atol=1e-5)
+    assert frame.profile == profile
+    assert frame.note == "Kept in 'ProPhoto test' colors."
     preview, scale, width, height = read_tiff_preview(path, max_edge=20)
     stride = round(1 / scale)
     assert (width, height) == (71, 53)
-    np.testing.assert_allclose(preview.pixels, expected[::stride, ::stride], atol=1e-6)
+    np.testing.assert_allclose(in_srgb(preview), expected[::stride, ::stride], atol=1e-5)
+    assert preview.profile == profile
     # Band size must not matter.
     from starlab.infrastructure.tiff_io import EncodedRows, _validated_page
 
@@ -173,7 +178,7 @@ def test_read_path_matches_numpy_oracle_streamed_and_thumbnail(tmp_path):
         page, note, conversion = _validated_page(tiff_file)
         with EncodedRows(page) as reader:
             small = _convert_integer_image(
-                reader.rows, (53, 71, 3), 65535, path, note, None, 5, conversion
+                reader.rows, (53, 71, 3), 65535, path, note, None, 5, conversion, True
             )
     np.testing.assert_array_equal(small.pixels, frame.pixels)
 

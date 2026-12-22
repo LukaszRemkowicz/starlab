@@ -11,6 +11,7 @@ import numpy as np
 
 from ..domain.array_types import Bounds, DoubleArray, FloatArray
 from ..domain.effects.diffusion import export_diffusion_bands, preview_diffusion
+from ..domain.effects.meteors import Meteor
 from ..domain.effects.profiles import image_diagonal, radial_extent
 from ..domain.effects.render import render_effects
 from ..domain.effects.settings import KINDS, EffectKind, EffectParameters, EffectSettings
@@ -55,10 +56,13 @@ class Preview:
     diffusion: Pixels | None = None
 
 
-class _MaskOption(TypedDict, total=False):
-    """Pass a mask only when supplied, preserving adapter call compatibility."""
+class _RenderOptions(TypedDict, total=False):
+    """Pass a mask or meteors only when supplied, preserving adapter call compatibility."""
 
     sky_mask: SkyMask
+    meteors: tuple[Meteor, ...]
+    origin: tuple[int, int]
+    meteor_source: Pixels
 
 
 def preview_source_filter(
@@ -165,6 +169,7 @@ def _render_region(
     sampling: int,
     cancel: Event | None,
     sky_mask: SkyMask | None = None,
+    meteors: tuple[Meteor, ...] = (),
 ) -> Preview:
     """Render a source-aligned crop while retaining full-image effect scaling."""
     check_cancel(cancel)
@@ -175,10 +180,25 @@ def _render_region(
     )
     view: _RegionView = _RegionView(frame.pixels[top:bottom, left:right])
     preview_frame: ImageFrame = ImageFrame(
-        view.pixels[::sampling, ::sampling], frame.name, frame.color_space, frame.note
+        view.pixels[::sampling, ::sampling],
+        frame.name,
+        frame.color_space,
+        frame.note,
+        frame.profile,
+    )
+    meteor_options: _RenderOptions = (
+        {"meteors": meteors, "origin": (left, top), "meteor_source": frame.pixels}
+        if meteors
+        else {}
     )
     effects: FloatArray = render_effects(
-        view, translated, settings, cancel, sampling=sampling, diagonal=diagonal
+        view,
+        translated,
+        settings,
+        cancel,
+        sampling=sampling,
+        diagonal=diagonal,
+        **meteor_options,
     )
     if sky_mask is not None:
         effects *= sky_mask.region((left, top, right, bottom), sampling)[..., None]
@@ -216,6 +236,7 @@ def render_preview(
     region: tuple[int, int, int, int] | None = None,
     region_sampling: int = 1,
     sky_mask: SkyMask | None = None,
+    meteors: tuple[Meteor, ...] = (),
 ) -> Preview:
     """Render an overview or source-aligned ROI without changing catalogue membership."""
     if region is not None:
@@ -227,6 +248,7 @@ def render_preview(
             region_sampling,
             cancel,
             sky_mask,
+            meteors,
         )
     # Integer subsampling keeps the coordinate mapping exact and bounds preview memory.
     limit: int = 1600
@@ -235,9 +257,17 @@ def render_preview(
     preview_frame: ImageFrame = (
         frame
         if scale == 1
-        else ImageFrame(frame.pixels[::scale, ::scale], frame.name, frame.color_space, frame.note)
+        else ImageFrame(
+            frame.pixels[::scale, ::scale],
+            frame.name,
+            frame.color_space,
+            frame.note,
+            frame.profile,
+        )
     )
-    mask_option: _MaskOption = {} if sky_mask is None else {"sky_mask": sky_mask}
+    mask_option: _RenderOptions = {} if sky_mask is None else {"sky_mask": sky_mask}
+    if meteors:
+        mask_option["meteors"] = meteors
     effects: FloatArray = render_effects(
         frame, stars, settings, cancel, sampling=scale, **mask_option
     )
@@ -308,6 +338,7 @@ def _export_bands(
     effects_only: bool,
     cancel: Event | None,
     sky_mask: SkyMask | None,
+    meteors: tuple[Meteor, ...] = (),
 ) -> Iterator[Pixels]:
     """Yield the final linear pixels one full-width band at a time."""
     diagonal: int = image_diagonal(frame.width, frame.height)
@@ -325,7 +356,15 @@ def _export_bands(
             visible, settings, (0, top, frame.width, bottom), diagonal
         )
         effects: FloatArray = render_effects(
-            _RegionView(source), translated, settings, cancel, diagonal=diagonal, export=True
+            _RegionView(source),
+            translated,
+            settings,
+            cancel,
+            diagonal=diagonal,
+            export=True,
+            meteors=meteors,
+            origin=(0, top),
+            meteor_source=frame.pixels,
         )
         if sky_mask is not None:
             effects *= sky_mask.region((0, top, frame.width, bottom), 1)[..., None]
@@ -409,9 +448,10 @@ class ImageServices:
         source: Path | None,
         cancel: Event | None = None,
         sky_mask: SkyMask | None = None,
+        meteors: tuple[Meteor, ...] = (),
     ) -> None:
         """Stream full-resolution row bands to the protected writer; no full-size layer exists."""
         bands: Iterator[Pixels] = _export_bands(
-            frame, stars, settings, effects_only, cancel, sky_mask
+            frame, stars, settings, effects_only, cancel, sky_mask, meteors
         )
         self.write(path, frame, bands, source_path=source, cancel=cancel)

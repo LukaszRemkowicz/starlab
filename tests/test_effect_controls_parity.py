@@ -118,7 +118,7 @@ def test_basic_and_advanced_keep_all_group_values_and_restore_sliders(qtbot):
         settings,
         **{
             kind: replace(getattr(settings, kind), intensity=71, saturation=23, hue=42)
-            for kind in ("primary", "secondary", "soft", "ring")
+            for kind in ("primary", "secondary", "soft", "ring", "meteor")
         },
     )
     panel.set_settings(settings)

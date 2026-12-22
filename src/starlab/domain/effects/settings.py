@@ -4,9 +4,12 @@ from dataclasses import dataclass, field, fields, replace
 from math import isfinite
 from typing import Literal
 
-type EffectKind = Literal["primary", "secondary", "soft", "ring"]
+type EffectKind = Literal["primary", "secondary", "soft", "ring", "meteor"]
 
+# Emission groups rendered around catalogue stars.
 KINDS: tuple[EffectKind, ...] = ("primary", "secondary", "soft", "ring")
+# Every control group: the star groups plus the glow on marked meteor trails.
+GROUPS: tuple[EffectKind, ...] = (*KINDS, "meteor")
 
 # CPU mappings are recovered; the UI retains the prototype's permitted ranges.
 RANGES = {
@@ -31,6 +34,8 @@ RANGES = {
     "inner_falloff": (0, 100),
     "outer_width": (1, 100),
     "outer_falloff": (0, 100),
+    "flares": (0, 10),
+    "softness": (0, 100),
 }
 PARAMETERS = {
     "primary": (
@@ -82,6 +87,7 @@ PARAMETERS = {
         "outer_width",
         "outer_falloff",
     ),
+    "meteor": ("intensity", "size", "flares", "softness", "saturation", "hue"),
 }
 
 
@@ -111,6 +117,8 @@ class EffectParameters:
     outer_falloff: float = 50
     diffusion: float = 0
     wide_halo_share: float = 30
+    flares: float = 2
+    softness: float = 0
 
     def __post_init__(self) -> None:
         """Reject nonfinite, out-of-range, or nonintegral point-count inputs."""
@@ -126,7 +134,7 @@ class EffectParameters:
 
 @dataclass(frozen=True)
 class EffectSettings:
-    """Keep independent parameter values for all four emission groups."""
+    """Keep independent parameter values for the four star groups and the meteor glow."""
 
     primary: EffectParameters = field(default_factory=EffectParameters)
     secondary: EffectParameters = field(
@@ -135,6 +143,9 @@ class EffectSettings:
     soft: EffectParameters = field(default_factory=lambda: EffectParameters(intensity=20, size=12))
     ring: EffectParameters = field(
         default_factory=lambda: EffectParameters(enabled=False, intensity=15)
+    )
+    meteor: EffectParameters = field(
+        default_factory=lambda: EffectParameters(intensity=60, size=30)
     )
 
     def __post_init__(self) -> None:
@@ -149,4 +160,4 @@ class EffectSettings:
     def disabled(cls) -> "EffectSettings":
         """Return the default control values with every group switched off."""
         base: EffectSettings = cls()
-        return cls(**{kind: replace(getattr(base, kind), enabled=False) for kind in KINDS})
+        return cls(**{kind: replace(getattr(base, kind), enabled=False) for kind in GROUPS})

@@ -27,3 +27,13 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         for item in items:
             if "gpu" in item.keywords:
                 item.add_marker(skip)
+
+
+@pytest.fixture(autouse=True)
+def srgb_display(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make pixmap values platform independent: tests read them as plain sRGB codes."""
+    from PySide6.QtGui import QColorSpace
+
+    from starlab.presentation.qt import image_view
+
+    monkeypatch.setattr(image_view, "DISPLAY_SPACE", QColorSpace.NamedColorSpace.SRgb)

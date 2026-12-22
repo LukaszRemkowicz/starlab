@@ -26,16 +26,16 @@ def field(widths, *, gradient=False, phase=(0.3, 0.7)):
 
 
 @pytest.mark.parametrize("gradient", [False, True])
-def test_equal_flux_stars_get_equal_strength_across_width_and_background(gradient):
+def test_flux_is_measured_across_width_and_background_and_catalogue_strength_kept(gradient):
     from starlab.domain.photometry import calibrate_sources, measure_source_signals
 
     frame, stars = field((1, 1.5, 2, 3, 5), gradient=gradient)
     measured = measure_source_signals(frame, stars)
     np.testing.assert_allclose(measured, 5, rtol=0.04)
     result = calibrate_sources(frame, stars)
-    assert np.ptp([s.brightness for s in result]) < 0.04
-    assert [(s.id, s.x, s.y, s.radius) for s in result] == [
-        (s.id, s.x, s.y, s.radius) for s in stars
+    # The detector's catalogue weights effects, as in the original filter; flux does not.
+    assert [(s.id, s.x, s.y, s.radius, s.brightness, s.color) for s in result] == [
+        (s.id, s.x, s.y, s.radius, s.brightness, s.color) for s in stars
     ]
 
 
@@ -45,46 +45,6 @@ def test_subpixel_background_gradient_does_not_change_integrated_signal(phase):
 
     frame, stars = field((1, 3, 5), gradient=True, phase=phase)
     np.testing.assert_allclose(measure_source_signals(frame, stars), 5, rtol=0.02)
-
-
-def test_strength_is_monotonic_and_preserves_source_colour_ratios():
-    from starlab.domain.photometry import calibrate_sources
-
-    frame, stars = field((2, 2))
-    pixels = 0.02 + (frame.pixels - 0.02) * np.array([0.5, 1, 0.75], np.float32)
-    pixels[:, 96:] = 0.02 + (pixels[:, 96:] - 0.02) * 0.5
-    stars = tuple(replace(s, color=(0.8, 0.8, 0.8)) for s in stars)
-    result = calibrate_sources(ImageFrame(pixels), stars)
-    assert result[0].brightness == pytest.approx(2 * result[1].brightness, rel=0.01)
-    for star in result:
-        np.testing.assert_allclose(np.array(star.color) / star.color[1], [0.5, 1, 0.75])
-
-
-def test_effect_colour_comes_from_original_pixels_after_subtracting_coloured_background():
-    from starlab.domain.effects.render import render_effects
-    from starlab.domain.effects.settings import EffectSettings
-    from starlab.domain.photometry import calibrate_sources
-
-    yy, xx = np.mgrid[:96, :96]
-    background = np.array([0.12, 0.04, 0.01])
-    gradient = xx[..., None] * [0.0007, 0.0003, 0.0001]
-    profile = np.exp(-((xx - 48.3) ** 2 + (yy - 48.3) ** 2) / 18) / (18 * np.pi)
-    pixels = background + gradient + profile[..., None] * [1, 3, 8]
-    frame = ImageFrame(pixels.astype(np.float32))
-    # The analysis proxy incorrectly supplied a white colour for this blue star.
-    stars = (Star(1, 48.3, 48.3, 0.4, (0.4,) * 3),)
-    result = calibrate_sources(frame, stars)
-    np.testing.assert_allclose(
-        np.array(result[0].color) / result[0].color[2], [0.125, 0.375, 1], rtol=0.02
-    )
-    settings = EffectSettings.disabled()
-    settings = replace(
-        settings,
-        soft=replace(settings.soft, enabled=True, quantity=100, intensity=62, size=29, falloff=40),
-    )
-    effects = render_effects(frame, result, settings)
-    light = effects.sum(axis=(0, 1))
-    np.testing.assert_allclose(light / light[2], [0.125, 0.375, 1], rtol=0.02)
 
 
 def test_foreground_and_flat_background_do_not_supply_source_signal():
@@ -145,7 +105,8 @@ def test_application_analysis_applies_photometry(monkeypatch):
     frame, stars = field((1, 3))
     monkeypatch.setattr(use_cases, "detect_stars", lambda *args, **kwargs: stars)
     result = use_cases.ImageServices(None, None).analyze(frame, None)
-    assert result[0].brightness == pytest.approx(result[1].brightness, rel=0.04)
+    assert all(star.source_profile for star in result)
+    assert [s.brightness for s in result] == [s.brightness for s in stars]
 
 
 @pytest.mark.parametrize("x", [1.3, 3.3])

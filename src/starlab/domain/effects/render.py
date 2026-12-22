@@ -11,6 +11,7 @@ from ..array_types import BoolArray, DoubleArray, FloatArray, IntArray, Position
 from ..imaging import ImageFrame, ImagePixels, Pixels, check_cancel
 from ..sky_mask import SkyMask
 from ..stars import Star, filter_stars
+from .meteors import Meteor, meteor_patches
 from .profiles import (
     ArrayCache,
     CacheKey,
@@ -39,13 +40,14 @@ LUMA = np.array([0.212639004, 0.715168655, 0.072192311], np.float32)
 
 
 def fit_to_white(light: Pixels) -> Pixels:
-    """Limit per-source RGB light to [0, 1] along a path to white.
+    """Limit per-source RGB light to [0, 1] along a path to white (meteor trails).
 
     Clipping each channel separately pushes bright colors toward pure primaries
     (orange cores turn yellow). Instead, an overbright color keeps its hue and
     luminance and loses only as much saturation as it must; luminance >= 1 is white.
     """
     result: Pixels = np.clip(light, 0, 1)
+    # shortcut: LUMA weights assume sRGB primaries; frames in wider spaces get approximate luminance
     if light.shape[1] != 3:
         return result
     peak: Pixels = light.max(axis=1)
@@ -373,7 +375,9 @@ def _group(
         for start in range(0, len(indices), 131072):
             check_cancel(cancel)
             pixels: IndexArray = indices[start : start + 131072]
-            factors: Pixels = 1 - fit_to_white(light[start : start + 131072] * intensity)
+            # Each channel is limited on its own, as in the original filter: an overbright
+            # star core keeps a tint instead of turning white.
+            factors: Pixels = 1 - np.clip(light[start : start + 131072] * intensity, 0, 1)
             if _grouped_ray_scene(kind, sampling, len(subset), diagonal is not None, export):
                 boundaries: IntArray = np.r_[0, np.flatnonzero(np.diff(pixels)) + 1]
                 transmission[pixels[boundaries]] *= np.multiply.reduceat(
@@ -386,6 +390,29 @@ def _group(
     return result if export else GROUP_CACHE.put(key, result)
 
 
+def meteor_layer(
+    shape: tuple[int, ...],
+    meteors: tuple[Meteor, ...],
+    parameters: EffectParameters,
+    source: Pixels,
+    origin: tuple[int, int] = (0, 0),
+    sampling: int = 1,
+) -> Pixels | None:
+    """Screen-compose every marked meteor's added light, fitted to white, on the output grid.
+
+    ``source`` is the whole image, whose trails are brightened.
+    """
+    layer: Pixels | None = None
+    for rows, columns, light in meteor_patches(
+        shape, meteors, parameters, source, origin, sampling
+    ):
+        if layer is None:
+            layer = np.zeros(shape, np.float32)
+        fitted: Pixels = fit_to_white(light.reshape(-1, shape[2])).reshape(light.shape)
+        layer[rows, columns] += (1 - layer[rows, columns]) * fitted
+    return layer
+
+
 def render_effects(
     frame: ImagePixels,
     stars: tuple[Star, ...],
@@ -396,11 +423,16 @@ def render_effects(
     diagonal: int | None = None,
     sky_mask: SkyMask | None = None,
     export: bool = False,
+    meteors: tuple[Meteor, ...] = (),
+    origin: tuple[int, int] = (0, 0),
+    meteor_source: Pixels | None = None,
 ) -> Pixels:
     """Render Screen-composed linear emission without modifying the source pixels.
 
     ``export`` marks a full-resolution band: layers bypass the shared caches (their keys
-    never repeat) and rays use the faster sparse path.
+    never repeat) and rays use the faster sparse path. ``meteors`` are in full-image
+    coordinates; ``origin`` is the frame's top-left corner there. Stars are already local.
+    ``meteor_source`` is the whole image when ``frame`` is only part of it.
     """
     check_cancel(cancel)
     stars = filter_stars(stars, sky_mask)
@@ -409,9 +441,7 @@ def render_effects(
     result: Pixels = np.zeros_like(frame.pixels[::sampling, ::sampling])
     maximum: float = max((star.brightness for star in stars), default=0.0)
     visible: tuple[Star, ...] = tuple(star for star in stars if star.visible)
-    if not visible:
-        return result
-    for kind in KINDS:
+    for kind in KINDS if visible else ():
         parameters: EffectParameters = getattr(settings, kind)
         if not parameters.enabled or parameters.intensity == 0 or parameters.quantity == 0:
             continue
@@ -419,6 +449,16 @@ def render_effects(
             frame, visible, maximum, kind, parameters, sampling, cancel, diagonal, export
         )
         result += (1 - result) * group
+    glow: Pixels | None = meteor_layer(
+        result.shape,
+        meteors,
+        settings.meteor,
+        frame.pixels if meteor_source is None else meteor_source,
+        origin,
+        sampling,
+    )
+    if glow is not None:
+        result += (1 - result) * glow
     check_cancel(cancel)
     if sky_mask is not None:
         result *= sky_mask.region((0, 0, frame.width, frame.height), sampling)[..., None]

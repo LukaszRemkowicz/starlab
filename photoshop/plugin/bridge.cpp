@@ -43,6 +43,7 @@ static void writeHeader(Block &b, uint32_t maxValue) {
     put32(b.base + 28, kStatusReady);
     put32(b.base + kModeOffset, kModeInteractive);
     put32(b.base + kSettingsLengthOffset, 0);
+    put32(b.base + kProfileLengthOffset, b.profileLength);
 }
 
 uint32_t settingsLength(const Block &b) {
@@ -68,9 +69,10 @@ uint32_t status(const Block &b) {
 #ifdef _WIN32
 
 bool create(Block &b, uint32_t width, uint32_t height, uint32_t channels, uint32_t depth,
-            uint32_t maxValue, std::string &err) {
+            uint32_t maxValue, std::string &err, const uint8_t *profile, size_t profileLength) {
     b.width = width; b.height = height; b.channels = channels; b.depth = depth;
-    b.size = kHeaderSize + b.rowBytes() * height + kSettingsCapacity;
+    b.profileLength = profile && profileLength <= kProfileCapacity ? uint32_t(profileLength) : 0;
+    b.size = kHeaderSize + b.rowBytes() * height + kSettingsCapacity + b.profileLength;
     b.name = uniqueName();
     std::wstring wname(b.name.begin(), b.name.end());  // ASCII only
     unsigned long long size = b.size;
@@ -81,6 +83,7 @@ bool create(Block &b, uint32_t width, uint32_t height, uint32_t channels, uint32
     b.base = static_cast<uint8_t *>(MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0));
     if (!b.base) { err = "Could not map shared memory for the image."; destroy(b); return false; }
     writeHeader(b, maxValue);
+    if (b.profileLength) std::memcpy(b.profile(), profile, b.profileLength);
     return true;
 }
 
@@ -131,9 +134,10 @@ bool run(const std::string &exe, const std::vector<std::string> &args, int &exit
 #else  // macOS
 
 bool create(Block &b, uint32_t width, uint32_t height, uint32_t channels, uint32_t depth,
-            uint32_t maxValue, std::string &err) {
+            uint32_t maxValue, std::string &err, const uint8_t *profile, size_t profileLength) {
     b.width = width; b.height = height; b.channels = channels; b.depth = depth;
-    b.size = kHeaderSize + b.rowBytes() * height + kSettingsCapacity;
+    b.profileLength = profile && profileLength <= kProfileCapacity ? uint32_t(profileLength) : 0;
+    b.size = kHeaderSize + b.rowBytes() * height + kSettingsCapacity + b.profileLength;
     b.name = uniqueName();
     b.fd = shm_open(("/" + b.name).c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
     if (b.fd < 0) { err = "Could not allocate shared memory for the image."; return false; }
@@ -143,6 +147,7 @@ bool create(Block &b, uint32_t width, uint32_t height, uint32_t channels, uint32
     b.base = static_cast<uint8_t *>(p);
     close(b.fd); b.fd = -1;  // mapping stays valid
     writeHeader(b, maxValue);
+    if (b.profileLength) std::memcpy(b.profile(), profile, b.profileLength);
     return true;
 }
 

@@ -10,6 +10,7 @@ from ..domain.imaging import ImageFrame, Pixels
 from ..domain.sky_mask import SkyMask
 
 if TYPE_CHECKING:
+    from ..domain.effects.meteors import Meteor
     from ..domain.effects.settings import EffectSettings
     from ..domain.stars import Star
     from .use_cases import Preview
@@ -83,6 +84,7 @@ class PreviewRenderer(Protocol):
         region_sampling: int = 1,
         max_edge: int = 1600,
         sky_mask: SkyMask | None = None,
+        meteors: tuple["Meteor", ...] = (),
     ) -> "Preview":
         """Return full-coordinate effect layers for an overview or sampled region."""
         ...

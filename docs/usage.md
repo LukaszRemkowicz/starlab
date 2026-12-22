@@ -16,9 +16,13 @@ In **Advanced**, lower **Wide halo share** for a glow close to the star or raise
 
 Primary and Secondary have separate controls under Spikes. Primary exposes the point count in addition to quantity, intensity, length, angle, sharpness, spread, saturation, hue and rainbow controls. Secondary uses a fixed angular pattern with its own quantity, intensity, geometry and color controls. Soft Flare and Ring Flare have independent radial-size, brightness, color and edge controls.
 
-Quantity controls an effect's source-brightness cutoff; it is not a detection-count limit. Increasing it can admit fainter measured sources. Intensity changes emitted effect light. Saturation 0 leaves the measured source color unchanged before compositing; positive values increase effect saturation and negative values (down to -100) reduce it. Per-source light brighter than the display range follows a path to white: it keeps its hue and luminance and loses only the saturation it must, so bright cores turn white instead of shifting toward pure primaries.
+Quantity controls an effect's source-brightness cutoff; it is not a detection-count limit. Increasing it can admit fainter measured sources. Intensity changes emitted effect light. Saturation 0 leaves the measured source color unchanged before compositing; positive values increase effect saturation and negative values (down to -100) reduce it. Star light brighter than the display range is limited channel by channel, so an overbright core keeps a tint of the star's color.
 
 Soft filter is separate from halo selection. It reduces small source wings and expands larger source profiles on the original image before any effect layers are composited. Soft Flare Quantity selects which sources it changes (the glow's brightness threshold; Quantity 0 selects none), Size and Edge falloff set the width and edge shape of the enlarged halo, and Saturation and Hue tint it. Intensity does not change this prefilter, so it stays active at `Intensity = 0` while Soft Flare is enabled. The counter beside Enable soft flare reports halo selection, not the number of source corrections. The slider additionally fades Soft Flare halos on small measured sources and strengthens them on large sources, so the halo does not undo the small-star reduction. Unmeasured sources keep their ordinary halo. At 0 both the source correction and this halo bias are neutral.
+
+## Meteors
+
+Meteor trails are found automatically while the photo is analyzed, and each one is brightened from its own photographed light. If a trail was missed, select the Meteor tool and drag along it; to remove a wrong one, click it with the Meteor tool. Undo works too. Once you add or remove a trail, your trails are kept when detection runs again. Without a sky mask, straight edges of the landscape may be picked up. Wide but faint lines, such as the edge of a nebula, are not taken for trails: a meteor is only wider than a star where it is bright enough to bloat. The Meteors tab has Intensity, Size, Flares, Soft, Color saturation and Color hue. Nothing is drawn: the trail's own light above the sky beside it is multiplied, so its texture, breaks and colors stay. The whole trail brightens a little; its flares, at the trail's brightest places where a breaking meteoroid flashed, brighten much more and swell with sharp edges; overbright light saturates towards the trail's own color instead of burning to white, and the trail's fine texture stays. Flares sets how many each trail gets (0 none, 1 only the brightest place, more for the next brightest ones); Intensity sets how strong they are (above 60 only the flares grow); Size how long and thick they are; Soft blurs them into a glow (0 keeps them sharp). Stars crossing a trail are left out of the swelling. Color saturation and Color hue shift the trail's measured color. Trails survive Detect stars, and the foreground mask hides the glow. Trails belong to the open image and are not saved in presets; the Photoshop "Last Filter" finds them again.
 
 ## Preview and manual edits
 
@@ -28,7 +32,7 @@ Original shows source pixels, Result includes source corrections and effect laye
 
 ## Save
 
-Presets are JSON settings files. Export writes a new 16-bit TIFF, either the complete Result or added Effects only on black. Source corrections cannot be represented by the added-light layer alone. The input image is never overwritten. The export color encoding is sRGB for RGB images; arbitrary original metadata is not retained.
+Presets are JSON settings files. Export writes a new 16-bit TIFF, either the complete Result or added Effects only on black. Source corrections cannot be represented by the added-light layer alone. The input image is never overwritten. Colors stay in the photo's own profile (Adobe RGB, ProPhoto, Display P3 and similar matrix/curve profiles are kept, not converted to sRGB), and the export embeds that profile; photos without a profile export as sRGB. Files saved without a profile are read as sRGB unless you pick another space in the Untagged box next to the image size (the choice is remembered and reopens the image). Arbitrary original metadata is not retained.
 
 ## Application identity
 
@@ -52,3 +56,5 @@ are written separately to `native-crash.log`, whose open descriptor remains vali
 when the startup log rotates. Tracing is enabled for the session unless another
 fault handler is already active. Logs are required: if the log folder or a log file cannot be created, the app shows the reason and does not start. Logs contain
 local diagnostic text, not image pixels, and are not uploaded.
+
+In the Photoshop filter, an RGB document's embedded ICC profile is used: the layer is edited in that profile's own colors and returned in them. Documents without a profile, with an unsupported (LUT-based) profile, or in Grayscale are treated as sRGB, and the note says so.
